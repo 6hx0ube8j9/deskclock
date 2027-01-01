@@ -1714,10 +1714,12 @@ private:
             }
             AppendMenuW(color_menu.get(), flags, IDM_COLOR_BASE + static_cast<UINT>(i), c.wide_name.c_str());
         }
-
-        AppendMenuW(more_menu.get(), MF_STRING | (cfg_.autostart ? MF_CHECKED : 0), IDM_AUTOSTART, L"开机启动");
+        
+        AppendMenuW(more_menu.get(), MF_STRING, IDM_OPEN_INI, L"打开配置.ini");
+        AppendMenuW(more_menu.get(), MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(more_menu.get(), MF_STRING | (cfg_.autostart ? MF_CHECKED : 0), IDM_AUTOSTART, L"开机自启");
         AppendMenuW(more_menu.get(), MF_STRING, IDM_RESET_POS, L"重置位置");
-        AppendMenuW(more_menu.get(), MF_STRING, IDM_HIDE_TRAY, L"隐藏托盘");
+        AppendMenuW(more_menu.get(), MF_STRING, IDM_HIDE_TRAY, L"隐藏托盘图标");
 
         AppendMenuW(menu.get(), MF_STRING | (cfg_.locked ? MF_CHECKED : 0), IDM_LOCK, L"锁定位置");
         if (AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(color_menu.get()), L"字体颜色")) {
@@ -1725,7 +1727,6 @@ private:
         } else {
             return {};
         }
-        AppendMenuW(menu.get(), MF_STRING, IDM_OPEN_INI, L"打开配置");
         if (AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(more_menu.get()), L"更多设置")) {
             more_menu.release();
         } else {
