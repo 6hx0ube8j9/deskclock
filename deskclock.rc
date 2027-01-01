@@ -1,6 +1,7 @@
 #include <winver.h>
 
 1 24 "deskclock.manifest"
+1 ICON "deskclock.ico"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION     0,1,0,0
