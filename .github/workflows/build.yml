@@ -1,0 +1,86 @@
+name: Build DeskClock
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Locate MSVC x64 toolchain
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsDir = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsDir) {
+            throw "MSVC x64 tools not found."
+          }
+          "VS_DIR=$vsDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build with MSVC
+        shell: cmd
+        run: |
+          call "%VS_DIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          call build.bat || exit /b 1
+
+      - name: Verify binary & generate SHA-256
+        shell: pwsh
+        run: |
+          if (-not (Test-Path deskclock.exe)) {
+            throw "deskclock.exe was not produced."
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 deskclock.exe).Hash.ToLowerInvariant()
+          "$hash  deskclock.exe" | Set-Content -Path deskclock.exe.sha256 -Encoding ascii
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deskclock-win-x64
+          path: |
+            deskclock.exe
+            deskclock.exe.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: deskclock-win-x64
+          path: dist
+
+      - name: Create or update GitHub Release
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/deskclock.exe dist/deskclock.exe.sha256 --clobber
+          else
+            gh release create "${TAG}" dist/deskclock.exe dist/deskclock.exe.sha256 \
+              --verify-tag \
+              --title "${TAG}" \
+              --generate-notes
+          fi
