@@ -177,7 +177,7 @@ constexpr std::array<DefaultPresetDef, 7> kDefaultPresets = {{
     { "晴蓝",   0x4A9CFF },
     { "雾灰",   0xCBD2DC },
     { "云白",   0xF5F7FA },
-    { "暖白",   0xF2E8D5 },    
+    { "暖白",   0xF2E8D5 },
     { "墨灰",   0x23272E },
     { "琥珀橙", 0xDB6204 },
 }};
@@ -803,11 +803,15 @@ public:
             0, 0, 0, 0, nullptr, nullptr, inst_, this);
         if (!ctrl_hwnd_) return 1;
 
-        const HWND init_owner = (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto)
-            ? find_desktop_owner()
-            : nullptr;
-        if (!create_clock_window(init_owner) && (!init_owner || !create_clock_window(nullptr))) return 1;
-        
+        const bool want_child = (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto);
+        const HWND init_owner = want_child ? find_desktop_owner() : nullptr;
+        if (!create_clock_window(init_owner, init_owner != nullptr)) {
+            if (!init_owner) return 1;
+            child_mode_failed_ = true;
+            if (!create_clock_window(nullptr, false)) return 1;
+        }
+        desktop_owner_ = clock_is_child_ ? init_owner : nullptr;
+
         dpi_ = get_window_dpi(clock_hwnd_);
         tray_icon_ = UniqueIcon(load_tray_icon(inst_, get_window_dpi(ctrl_hwnd_)));
         ensure_anchor_valid();
@@ -829,6 +833,8 @@ private:
     HWND ctrl_hwnd_ = nullptr;
     HWND clock_hwnd_ = nullptr;
     HWND desktop_owner_ = nullptr;
+    bool clock_is_child_ = false;
+    bool child_mode_failed_ = false;
     UINT wm_taskbar_created_ = 0;
     UINT dpi_ = 96;
     WORD last_second_ = 61;
@@ -861,13 +867,17 @@ private:
     bool cached_date_bold_ = false;
     bool cached_time_bold_ = false;
 
-    bool create_clock_window(HWND owner = nullptr) {
-        const DWORD ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
-                               (cfg_.locked ? WS_EX_TRANSPARENT : 0);
+    bool create_clock_window(HWND parent = nullptr, bool as_child = false) {
+        const DWORD style = as_child ? (WS_CHILD | WS_VISIBLE) : WS_POPUP;
+        const DWORD ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE |
+                               (as_child ? WS_EX_TRANSPARENT
+                                         : (WS_EX_TOOLWINDOW | (cfg_.locked ? WS_EX_TRANSPARENT : 0)));
         clock_hwnd_ = CreateWindowExW(
-            ex_style, kClockClassName, L"DeskClock", WS_POPUP,
-            0, 0, 100, 50, owner, nullptr, inst_, this);
-        return clock_hwnd_ != nullptr;
+            ex_style, kClockClassName, L"DeskClock", style,
+            0, 0, 100, 50, parent, nullptr, inst_, this);
+        if (!clock_hwnd_) return false;
+        clock_is_child_ = as_child;
+        return true;
     }
 
     void refresh_mtime() {
@@ -881,7 +891,8 @@ private:
     }
 
     void ensure_ini_exists() {
-        if (GetFileAttributesW(ini_path_.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (GetFileAttributesW(ini_path_.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetLastError() == ERROR_FILE_NOT_FOUND) {
             write_file_bytes_atomic(ini_path_, build_default_ini(cfg_));
             refresh_mtime();
         }
@@ -958,6 +969,7 @@ private:
             sync_tray_icon();
         }
         if (cfg_.locked != old_locked || cfg_.desktop_mode != old_mode) {
+            if (cfg_.desktop_mode != old_mode) child_mode_failed_ = false;
             apply_window_mode();
         }
         render_clock();
@@ -1003,31 +1015,52 @@ private:
     }
 
     void apply_window_mode() {
-        if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) return;
-
         if (cfg_.locked) {
-            HWND target_owner = (cfg_.desktop_mode == DesktopMode::Auto) ? find_desktop_owner() : nullptr;
-            if (GetWindow(clock_hwnd_, GW_OWNER) != target_owner) {
-                DestroyWindow(clock_hwnd_);
+            const bool want_child = (cfg_.desktop_mode == DesktopMode::Auto && !child_mode_failed_);
+            HWND target_parent = want_child ? find_desktop_owner() : nullptr;
+            const bool use_child = (target_parent != nullptr);
+
+            const bool need_recreate =
+                !clock_hwnd_ || !IsWindow(clock_hwnd_) ||
+                clock_is_child_ != use_child ||
+                (use_child && GetParent(clock_hwnd_) != target_parent);
+
+            if (need_recreate) {
+                if (clock_hwnd_ && IsWindow(clock_hwnd_)) {
+                    DestroyWindow(clock_hwnd_);
+                }
                 clock_hwnd_ = nullptr;
-                if (!create_clock_window(target_owner)) {
-                    target_owner = nullptr;
-                    if (!create_clock_window(nullptr)) return;
+                clock_is_child_ = false;
+                if (!create_clock_window(target_parent, use_child)) {
+                    if (use_child) child_mode_failed_ = true;
+                    target_parent = nullptr;
+                    if (!create_clock_window(nullptr, false)) return;
                 }
                 dpi_ = get_window_dpi(clock_hwnd_);
             }
-            desktop_owner_ = target_owner;
+            desktop_owner_ = clock_is_child_ ? target_parent : nullptr;
 
             LONG_PTR ex_style = GetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE);
-            ex_style |= (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+            ex_style |= (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+            if (!clock_is_child_) ex_style |= WS_EX_TOOLWINDOW;
             SetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE, ex_style);
-            SetWindowPos(clock_hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+
+            // WS_CHILD 下的 HWND_TOP 仅在桌面宿主内部置顶（位于 SHELLDLL_DefView 上方），不会盖住普通窗口
+            SetWindowPos(clock_hwnd_, clock_is_child_ ? HWND_TOP : HWND_BOTTOM, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         } else {
-            if (GetWindow(clock_hwnd_, GW_OWNER) != nullptr) {
-                DestroyWindow(clock_hwnd_);
+            child_mode_failed_ = false;
+            const bool need_recreate =
+                !clock_hwnd_ || !IsWindow(clock_hwnd_) ||
+                clock_is_child_ || GetWindow(clock_hwnd_, GW_OWNER) != nullptr;
+
+            if (need_recreate) {
+                if (clock_hwnd_ && IsWindow(clock_hwnd_)) {
+                    DestroyWindow(clock_hwnd_);
+                }
                 clock_hwnd_ = nullptr;
-                if (!create_clock_window(nullptr)) return;
+                clock_is_child_ = false;
+                if (!create_clock_window(nullptr, false)) return;
                 dpi_ = get_window_dpi(clock_hwnd_);
             }
             desktop_owner_ = nullptr;
@@ -1056,10 +1089,9 @@ private:
 
     void render_clock() {
         if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) {
-            if (!create_clock_window()) return;
-            dpi_ = get_window_dpi(clock_hwnd_);
             apply_window_mode();
-        } else if (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto &&
+            if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) return;
+        } else if (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto && !child_mode_failed_ &&
                    (!desktop_owner_ || !IsWindow(desktop_owner_))) {
             apply_window_mode();
         }
@@ -1254,6 +1286,9 @@ private:
         }
 
         POINT dst_pt{ cfg_.anchor_x - width, cfg_.anchor_y };
+        if (clock_is_child_ && desktop_owner_ && IsWindow(desktop_owner_)) {
+            ScreenToClient(desktop_owner_, &dst_pt);
+        }
         POINT src_pt{ 0, 0 };
         SIZE wnd_sz{ width, height };
         BLENDFUNCTION blend{};
@@ -1262,9 +1297,20 @@ private:
         blend.AlphaFormat = AC_SRC_ALPHA;
 
         HDC screen_dc = GetDC(nullptr);
-        UpdateLayeredWindow(clock_hwnd_, screen_dc, &dst_pt, &wnd_sz,
-                            dst_dc_.get(), &src_pt, 0, &blend, ULW_ALPHA);
+        const BOOL ok = UpdateLayeredWindow(clock_hwnd_, screen_dc, &dst_pt, &wnd_sz,
+                                            dst_dc_.get(), &src_pt, 0, &blend, ULW_ALPHA);
         ReleaseDC(nullptr, screen_dc);
+        if (!ok && clock_is_child_) {
+            child_mode_failed_ = true;
+            apply_window_mode();
+            if (clock_hwnd_ && IsWindow(clock_hwnd_)) {
+                POINT pop_pt{ cfg_.anchor_x - width, cfg_.anchor_y };
+                HDC sdc = GetDC(nullptr);
+                UpdateLayeredWindow(clock_hwnd_, sdc, &pop_pt, &wnd_sz,
+                                    dst_dc_.get(), &src_pt, 0, &blend, ULW_ALPHA);
+                ReleaseDC(nullptr, sdc);
+            }
+        }
     }
 
     void schedule_next_tick(UINT override_ms = 0) {
@@ -1389,6 +1435,7 @@ private:
     LRESULT handle_ctrl_msg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wm_taskbar_created_ != 0 && msg == wm_taskbar_created_) {
             tray_added_ = false;
+            child_mode_failed_ = false;
             tray_icon_ = UniqueIcon(load_tray_icon(inst_, get_window_dpi(hwnd)));
             sync_tray_icon();
             SetTimer(hwnd, kTimerReattach, 250, nullptr);
@@ -1411,10 +1458,6 @@ private:
             }
             if (wp == kTimerReattach) {
                 KillTimer(hwnd, kTimerReattach);
-                if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) {
-                    if (!create_clock_window()) return 0;
-                    dpi_ = get_window_dpi(clock_hwnd_);
-                }
                 apply_window_mode();
                 render_clock();
                 return 0;
@@ -1451,15 +1494,19 @@ private:
             return 0;
 
         case WM_DISPLAYCHANGE: {
+            child_mode_failed_ = false;
             ensure_anchor_valid();
             if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) {
-                create_clock_window();
+                apply_window_mode();
             }
-            dpi_ = get_window_dpi(clock_hwnd_);
+            if (clock_hwnd_ && IsWindow(clock_hwnd_)) {
+                dpi_ = get_window_dpi(clock_hwnd_);
+            }
             if (cfg_.locked) apply_window_mode();
             render_clock();
 
-            const UINT settled_dpi = get_window_dpi(clock_hwnd_);
+            const UINT settled_dpi = (clock_hwnd_ && IsWindow(clock_hwnd_))
+                ? get_window_dpi(clock_hwnd_) : dpi_;
             if (settled_dpi != dpi_) {
                 dpi_ = settled_dpi;
                 render_clock();
