@@ -861,7 +861,7 @@ private:
     bool cached_date_bold_ = false;
     bool cached_time_bold_ = false;
 
-    bool create_clock_window() {
+    bool create_clock_window(HWND owner = nullptr) {
         const DWORD ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
                                (cfg_.locked ? WS_EX_TRANSPARENT : 0);
         clock_hwnd_ = CreateWindowExW(
