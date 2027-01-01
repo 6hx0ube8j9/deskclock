@@ -127,7 +127,8 @@ struct UniqueIcon {
 
 struct UniqueMenu {
     HMENU h = nullptr;
-    explicit UniqueMenu(HMENU m = nullptr) : h(m) {}
+    UniqueMenu() = default;
+    explicit UniqueMenu(HMENU m) : h(m) {}
     ~UniqueMenu() { if (h) DestroyMenu(h); }
     UniqueMenu(const UniqueMenu&) = delete;
     UniqueMenu& operator=(const UniqueMenu&) = delete;
