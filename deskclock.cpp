@@ -127,6 +127,7 @@ struct UniqueMenu {
         return *this;
     }
     HMENU get() const { return h; }
+    HMENU release() noexcept { return std::exchange(h, nullptr); }
 };
 
 struct UniqueKey {
@@ -171,12 +172,14 @@ struct DefaultPresetDef {
     uint32_t rgb;
 };
 
-constexpr std::array<DefaultPresetDef, 5> kDefaultPresets = {{
-    { "柔白", 0xF5F7FA },
-    { "雾灰", 0xCBD2DC },
-    { "暖白", 0xF2E8D5 },
-    { "晴蓝", 0x4A9CFF },
-    { "墨灰", 0x23272E },
+constexpr std::array<DefaultPresetDef, 7> kDefaultPresets = {{
+    { "柔白",   0xE5E7EB },
+    { "晴蓝",   0x4A9CFF },
+    { "雾灰",   0xCBD2DC },
+    { "云白",   0xF5F7FA },
+    { "暖白",   0xF2E8D5 },    
+    { "墨灰",   0x23272E },
+    { "琥珀橙", 0xDB6204 },
 }};
 
 enum class DesktopMode { Auto, Bottom };
@@ -187,7 +190,7 @@ struct Config {
     std::wstring time_font;   // 留空时回退到 font
     std::string color_value = "柔白";
     std::string active_color_name = "柔白";
-    uint32_t color_rgb = 0xF5F7FA;
+    uint32_t color_rgb = 0xE5E7EB;
     int opacity = 240;
     bool shadow = true;
 
@@ -358,38 +361,53 @@ bool read_file_bytes(const std::wstring& path, std::string& out) {
     UniqueHandle h(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (h.get() == INVALID_HANDLE_VALUE) return false;
+    if (GetFileType(h.get()) != FILE_TYPE_DISK) return false;
     LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h.get(), &sz) || sz.QuadPart < 0 || sz.QuadPart > 1024 * 1024) return false;
+    if (!GetFileSizeEx(h.get(), &sz) || sz.QuadPart < 0 || sz.QuadPart > 128 * 1024) return false;
     out.resize(static_cast<size_t>(sz.QuadPart));
     if (out.empty()) return true;
     DWORD read = 0;
-    return ReadFile(h.get(), out.data(), static_cast<DWORD>(out.size()), &read, nullptr) != FALSE &&
-           read == out.size();
+    if (!ReadFile(h.get(), out.data(), static_cast<DWORD>(out.size()), &read, nullptr) ||
+        read != out.size()) {
+        out.clear();
+        return false;
+    }
+    if (out.find('\0') != std::string::npos) {
+        out.clear();
+        return false;
+    }
+    return true;
 }
 
 bool write_file_bytes_atomic(const std::wstring& path, std::string_view data) {
-    const std::wstring tmp = path + L".tmp";
-    {
-        UniqueHandle h(CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                   FILE_ATTRIBUTE_NORMAL, nullptr));
-        if (h.get() == INVALID_HANDLE_VALUE) return false;
-        DWORD written = 0;
-        if (!data.empty() &&
-            (!WriteFile(h.get(), data.data(), static_cast<DWORD>(data.size()), &written, nullptr) ||
-             written != data.size())) {
-            DeleteFileW(tmp.c_str());
-            return false;
+    static UINT seq = 0;
+    const DWORD pid = GetCurrentProcessId();
+    std::wstring tmp;
+    UniqueHandle h;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        tmp = path + L"." + std::to_wstring(pid) + L"." + std::to_wstring(++seq) + L".tmp";
+        HANDLE raw = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (raw != INVALID_HANDLE_VALUE) {
+            h = UniqueHandle(raw);
+            break;
         }
+        if (GetLastError() != ERROR_FILE_EXISTS) return false;
+    }
+    if (!h.get() || h.get() == INVALID_HANDLE_VALUE) return false;
+
+    DWORD written = 0;
+    const bool ok = data.empty() ||
+                    (WriteFile(h.get(), data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+                     written == data.size());
+    h = UniqueHandle{};  // MoveFileExW 前先关闭句柄
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        return false;
     }
     if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
-        UniqueHandle h(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
-                                   FILE_ATTRIBUTE_NORMAL, nullptr));
-        if (h.get() == INVALID_HANDLE_VALUE) return false;
-        DWORD written = 0;
-        return data.empty() ||
-               (WriteFile(h.get(), data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
-                written == data.size());
+        return false;
     }
     return true;
 }
@@ -452,6 +470,10 @@ bool update_ini_keys(const std::wstring& path,
                      const Config& fallback_cfg) {
     std::string raw;
     if (!read_file_bytes(path, raw)) {
+        const DWORD attr = GetFileAttributesW(path.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND) {
+            return false;
+        }
         raw = build_default_ini(fallback_cfg);
     }
     std::vector<std::string> lines = split_lines(raw);
@@ -507,6 +529,7 @@ bool update_ini_keys(const std::wstring& path,
     }
 
     std::string out;
+    out.reserve(raw.size() + 256);
     for (const auto& line : lines) {
         out += line;
         out += "\r\n";
@@ -571,9 +594,9 @@ Config parse_ini_content(std::string_view raw) {
         } else if (ascii_iequals(key, "desktop_mode")) {
             cfg.desktop_mode = ascii_iequals(val, "bottom") ? DesktopMode::Bottom : DesktopMode::Auto;
         } else if (ascii_iequals(key, "anchor_x")) {
-            if (auto v = parse_int(val)) { cfg.anchor_x = *v; saw_anchor_x = true; }
+            if (auto v = parse_int(val)) { cfg.anchor_x = std::clamp(*v, -32768, 32767); saw_anchor_x = true; }
         } else if (ascii_iequals(key, "anchor_y")) {
-            if (auto v = parse_int(val)) { cfg.anchor_y = *v; saw_anchor_y = true; }
+            if (auto v = parse_int(val)) { cfg.anchor_y = std::clamp(*v, -32768, 32767); saw_anchor_y = true; }
         } else if (ascii_iequals(key, "locked")) {
             if (auto b = parse_bool(val)) cfg.locked = *b;
         } else if (ascii_iequals(key, "show_tray")) {
@@ -641,11 +664,15 @@ void compute_default_anchor(UINT dpi, int& out_x, int& out_y) {
 }
 
 bool is_anchor_on_screen(int ax, int ay) {
+    ax = std::clamp(ax, -32768, 32767);
+    ay = std::clamp(ay, -32768, 32767);
     const POINT p{ ax - 16, ay + 16 };
     return MonitorFromPoint(p, MONITOR_DEFAULTTONULL) != nullptr;
 }
 
 void sync_autostart_registry(bool enabled, const std::wstring& exe_path) {
+    if (enabled && exe_path.empty()) return;
+
     HKEY raw = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunRegPath, 0, nullptr, 0,
                         KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &raw, nullptr) != ERROR_SUCCESS) {
@@ -654,12 +681,18 @@ void sync_autostart_registry(bool enabled, const std::wstring& exe_path) {
     UniqueKey key(raw);
     if (enabled) {
         const std::wstring target = L"\"" + exe_path + L"\"";
-        wchar_t cur[MAX_PATH * 2]{};
-        DWORD size = sizeof(cur);
+        std::wstring cur(target.size() + 2, L'\0');
+        DWORD size = static_cast<DWORD>((cur.size() - 1) * sizeof(wchar_t));
         DWORD type = 0;
-        const bool same = (RegQueryValueExW(key.get(), kRunRegValue, nullptr, &type,
-                                            reinterpret_cast<LPBYTE>(cur), &size) == ERROR_SUCCESS) &&
-                          type == REG_SZ && target == cur;
+        const LSTATUS st = RegQueryValueExW(
+            key.get(), kRunRegValue, nullptr, &type,
+            reinterpret_cast<LPBYTE>(cur.data()), &size);
+        bool same = false;
+        if (st == ERROR_SUCCESS && type == REG_SZ && (size % sizeof(wchar_t)) == 0) {
+            size_t chars = size / sizeof(wchar_t);
+            if (chars > 0 && cur[chars - 1] == L'\0') --chars;
+            same = (std::wstring_view(cur.data(), chars) == target);
+        }
         if (!same) {
             RegSetValueExW(key.get(), kRunRegValue, 0, REG_SZ,
                            reinterpret_cast<const BYTE*>(target.c_str()),
@@ -798,6 +831,26 @@ private:
     std::wstring ini_path_;
     Config cfg_{};
     UniqueIcon tray_icon_{};
+    bool in_modal_ = false;
+
+    UniqueDC measure_dc_{};
+    UniqueDC mask_dc_{};
+    UniqueDC dst_dc_{};
+    UniqueGdiObj mask_bmp_{};
+    UniqueGdiObj dst_bmp_{};
+    uint8_t* mask_bits_ = nullptr;
+    uint8_t* dst_bits_ = nullptr;
+    int cached_w_ = 0;
+    int cached_h_ = 0;
+
+    UniqueGdiObj date_font_{};
+    UniqueGdiObj time_font_{};
+    std::wstring cached_date_font_name_;
+    std::wstring cached_time_font_name_;
+    int cached_date_px_ = 0;
+    int cached_time_px_ = 0;
+    bool cached_date_bold_ = false;
+    bool cached_time_bold_ = false;
 
     bool create_clock_window() {
         clock_hwnd_ = CreateWindowExW(
@@ -836,11 +889,15 @@ private:
             cfg_ = parse_ini_content(raw);
             refresh_mtime();
         } else {
+            const DWORD attr = GetFileAttributesW(ini_path_.c_str());
+            const bool missing = (attr == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND);
             fill_default_colors(cfg_.colors);
             resolve_active_color(cfg_);
             ensure_anchor_valid();
-            write_file_bytes_atomic(ini_path_, build_default_ini(cfg_));
-            refresh_mtime();
+            if (missing) {
+                write_file_bytes_atomic(ini_path_, build_default_ini(cfg_));
+                refresh_mtime();
+            }
         }
 
         if (shift_held) {
@@ -866,23 +923,30 @@ private:
         last_mtime_ = ft;
         has_mtime_ = true;
 
-        const Config old_cfg = cfg_;
+        const bool old_autostart = cfg_.autostart;
+        const bool old_show_tray = cfg_.show_tray;
+        const bool old_locked = cfg_.locked;
+        const DesktopMode old_mode = cfg_.desktop_mode;
+        const bool old_has_anchor = cfg_.has_anchor;
+        const int old_anchor_x = cfg_.anchor_x;
+        const int old_anchor_y = cfg_.anchor_y;
+
         Config next = parse_ini_content(raw);
         if (!next.has_anchor) {
-            next.anchor_x = old_cfg.anchor_x;
-            next.anchor_y = old_cfg.anchor_y;
-            next.has_anchor = old_cfg.has_anchor;
+            next.anchor_x = old_anchor_x;
+            next.anchor_y = old_anchor_y;
+            next.has_anchor = old_has_anchor;
         }
         cfg_ = std::move(next);
         ensure_anchor_valid();
 
-        if (cfg_.autostart != old_cfg.autostart) {
+        if (cfg_.autostart != old_autostart) {
             sync_autostart_registry(cfg_.autostart, exe_path_);
         }
-        if (cfg_.show_tray != old_cfg.show_tray) {
+        if (cfg_.show_tray != old_show_tray) {
             sync_tray_icon();
         }
-        if (cfg_.locked != old_cfg.locked || cfg_.desktop_mode != old_cfg.desktop_mode) {
+        if (cfg_.locked != old_locked || cfg_.desktop_mode != old_mode) {
             apply_window_mode();
         }
         render_clock();
@@ -997,34 +1061,51 @@ private:
         const wchar_t* date_font_name = cfg_.date_font.empty() ? cfg_.font.c_str() : cfg_.date_font.c_str();
         const wchar_t* time_font_name = cfg_.time_font.empty() ? cfg_.font.c_str() : cfg_.time_font.c_str();
 
-        UniqueGdiObj date_font(CreateFontW(
-            date_px, 0, 0, 0, cfg_.date_bold ? FW_SEMIBOLD : FW_NORMAL,
-            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
-            CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-            date_font_name));
-        UniqueGdiObj time_font(CreateFontW(
-            time_px, 0, 0, 0, cfg_.time_bold ? FW_SEMIBOLD : FW_NORMAL,
-            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
-            CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-            time_font_name));
-        if (!date_font.as<HFONT>() || !time_font.as<HFONT>()) return;
+        if (!date_font_.as<HFONT>() || cached_date_px_ != date_px ||
+            cached_date_bold_ != cfg_.date_bold || cached_date_font_name_ != date_font_name) {
+            UniqueGdiObj next(CreateFontW(
+                date_px, 0, 0, 0, cfg_.date_bold ? FW_SEMIBOLD : FW_NORMAL,
+                FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
+                CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                date_font_name));
+            if (!next.as<HFONT>()) return;
+            date_font_ = std::move(next);
+            cached_date_px_ = date_px;
+            cached_date_bold_ = cfg_.date_bold;
+            cached_date_font_name_ = date_font_name;
+        }
+        if (!time_font_.as<HFONT>() || cached_time_px_ != time_px ||
+            cached_time_bold_ != cfg_.time_bold || cached_time_font_name_ != time_font_name) {
+            UniqueGdiObj next(CreateFontW(
+                time_px, 0, 0, 0, cfg_.time_bold ? FW_SEMIBOLD : FW_NORMAL,
+                FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
+                CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                time_font_name));
+            if (!next.as<HFONT>()) return;
+            time_font_ = std::move(next);
+            cached_time_px_ = time_px;
+            cached_time_bold_ = cfg_.time_bold;
+            cached_time_font_name_ = time_font_name;
+        }
 
-        UniqueDC measure_dc(CreateCompatibleDC(nullptr));
-        if (!measure_dc.get()) return;
+        if (!measure_dc_.get()) measure_dc_ = UniqueDC(CreateCompatibleDC(nullptr));
+        if (!mask_dc_.get()) mask_dc_ = UniqueDC(CreateCompatibleDC(nullptr));
+        if (!dst_dc_.get()) dst_dc_ = UniqueDC(CreateCompatibleDC(nullptr));
+        if (!measure_dc_.get() || !mask_dc_.get() || !dst_dc_.get()) return;
 
         SIZE date_sz{};
         {
-            SelectGuard g(measure_dc.get(), date_font.as<HFONT>());
-            GetTextExtentPoint32W(measure_dc.get(), date_buf, static_cast<int>(wcslen(date_buf)), &date_sz);
+            SelectGuard g(measure_dc_.get(), date_font_.as<HFONT>());
+            GetTextExtentPoint32W(measure_dc_.get(), date_buf, static_cast<int>(wcslen(date_buf)), &date_sz);
         }
 
         int time_w = 0;
         int time_h = 0;
         {
-            SelectGuard g(measure_dc.get(), time_font.as<HFONT>());
+            SelectGuard g(measure_dc_.get(), time_font_.as<HFONT>());
             TEXTMETRICW tm{};
-            GetTextMetricsW(measure_dc.get(), &tm);
-            time_w = measure_time_width(measure_dc.get(), time_buf, cfg_.tabular_digits);
+            GetTextMetricsW(measure_dc_.get(), &tm);
+            time_w = measure_time_width(measure_dc_.get(), time_buf, cfg_.tabular_digits);
             time_h = tm.tmHeight;
         }
 
@@ -1041,9 +1122,11 @@ private:
         const int shadow_off = draw_shadow ? std::max(1, MulDiv(2, dpi, 96)) : 0;
         const int shadow_pad = draw_shadow ? (shadow_off + 2) : 0;
 
+        constexpr int kMaxCanvasW = 2560;
+        constexpr int kMaxCanvasH = 1024;
         const int min_x = std::min(-time_w, date_dx - static_cast<int>(date_sz.cx));
         const int max_x = std::max(0, date_dx);
-        const int width = std::max(16, (max_x - min_x) + pad_x * 2 + shadow_pad);
+        const int width = std::clamp((max_x - min_x) + pad_x * 2 + shadow_pad, 16, kMaxCanvasW);
         const int origin_x = pad_x - min_x;
         const int date_x = origin_x + date_dx - static_cast<int>(date_sz.cx);
         const int time_x = origin_x - time_w;
@@ -1052,57 +1135,70 @@ private:
         const int top_shift = (raw_time_y < pad_y) ? (pad_y - raw_time_y) : 0;
         const int date_y = pad_y + top_shift;
         const int time_y = raw_time_y + top_shift;
-        const int height = std::max(16, std::max(date_y + static_cast<int>(date_sz.cy), time_y + time_h) + pad_y + shadow_pad);
+        const int height = std::clamp(
+            std::max(date_y + static_cast<int>(date_sz.cy), time_y + time_h) + pad_y + shadow_pad,
+            16, kMaxCanvasH);
 
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = width;
-        bmi.bmiHeader.biHeight = -height;
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
+        const bool need_alloc =
+            !mask_bmp_.as<HBITMAP>() || !dst_bmp_.as<HBITMAP>() || !mask_bits_ || !dst_bits_ ||
+            width > cached_w_ || height > cached_h_ ||
+            static_cast<size_t>(cached_w_) * static_cast<size_t>(cached_h_) >
+                static_cast<size_t>(width) * static_cast<size_t>(height) * 2u;
+        if (need_alloc) {
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = width;
+            bmi.bmiHeader.biHeight = -height;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
 
-        void* mask_raw = nullptr;
-        void* dst_raw = nullptr;
-        UniqueDC mask_dc(CreateCompatibleDC(nullptr));
-        UniqueDC dst_dc(CreateCompatibleDC(nullptr));
-        if (!mask_dc.get() || !dst_dc.get()) return;
+            void* m_raw = nullptr;
+            void* d_raw = nullptr;
+            UniqueGdiObj m_bmp(CreateDIBSection(mask_dc_.get(), &bmi, DIB_RGB_COLORS, &m_raw, nullptr, 0));
+            UniqueGdiObj d_bmp(CreateDIBSection(dst_dc_.get(), &bmi, DIB_RGB_COLORS, &d_raw, nullptr, 0));
+            if (!m_bmp.as<HBITMAP>() || !d_bmp.as<HBITMAP>() || !m_raw || !d_raw) return;
 
-        UniqueGdiObj mask_bmp(CreateDIBSection(mask_dc.get(), &bmi, DIB_RGB_COLORS, &mask_raw, nullptr, 0));
-        UniqueGdiObj dst_bmp(CreateDIBSection(dst_dc.get(), &bmi, DIB_RGB_COLORS, &dst_raw, nullptr, 0));
-        if (!mask_bmp.as<HBITMAP>() || !dst_bmp.as<HBITMAP>() || !mask_raw || !dst_raw) return;
+            mask_bmp_ = std::move(m_bmp);
+            dst_bmp_ = std::move(d_bmp);
+            mask_bits_ = static_cast<uint8_t*>(m_raw);
+            dst_bits_ = static_cast<uint8_t*>(d_raw);
+            cached_w_ = width;
+            cached_h_ = height;
+        }
 
-        SelectGuard gm(mask_dc.get(), mask_bmp.as<HBITMAP>());
-        SelectGuard gd(dst_dc.get(), dst_bmp.as<HBITMAP>());
+        SelectGuard gm(mask_dc_.get(), mask_bmp_.as<HBITMAP>());
+        SelectGuard gd(dst_dc_.get(), dst_bmp_.as<HBITMAP>());
 
-        const size_t total_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
-        std::memset(mask_raw, 0, total_bytes);
-        std::memset(dst_raw, 0, total_bytes);
+        const size_t stride = static_cast<size_t>(cached_w_);
+        const size_t active_bytes = stride * static_cast<size_t>(height) * 4u;
+        std::memset(mask_bits_, 0, active_bytes);
+        std::memset(dst_bits_, 0, active_bytes);
 
-        SetBkMode(mask_dc.get(), TRANSPARENT);
-        SetTextColor(mask_dc.get(), RGB(255, 255, 255));
+        SetBkMode(mask_dc_.get(), TRANSPARENT);
+        SetTextColor(mask_dc_.get(), RGB(255, 255, 255));
         {
-            SelectGuard gf(mask_dc.get(), date_font.as<HFONT>());
-            TextOutW(mask_dc.get(), date_x, date_y, date_buf, static_cast<int>(wcslen(date_buf)));
+            SelectGuard gf(mask_dc_.get(), date_font_.as<HFONT>());
+            TextOutW(mask_dc_.get(), date_x, date_y, date_buf, static_cast<int>(wcslen(date_buf)));
         }
         {
-            SelectGuard gf(mask_dc.get(), time_font.as<HFONT>());
-            draw_time_text(mask_dc.get(), time_x, time_y, time_buf, cfg_.tabular_digits);
+            SelectGuard gf(mask_dc_.get(), time_font_.as<HFONT>());
+            draw_time_text(mask_dc_.get(), time_x, time_y, time_buf, cfg_.tabular_digits);
         }
         GdiFlush();
 
-        const auto* mask = static_cast<const uint8_t*>(mask_raw);
-        auto* dst = static_cast<uint8_t*>(dst_raw);
         const uint32_t opacity = static_cast<uint32_t>(std::clamp(cfg_.opacity, 16, 255));
 
         auto sample_mask = [&](int x, int y) -> uint32_t {
             if (x < 0 || y < 0 || x >= width || y >= height) return 0;
-            return mask[(y * width + x) * 4 + 1];
+            return mask_bits_[(static_cast<size_t>(y) * stride + static_cast<size_t>(x)) * 4u + 1u];
         };
 
         for (int y = 0; y < height; ++y) {
+            const size_t row = static_cast<size_t>(y) * stride;
             for (int x = 0; x < width; ++x) {
-                uint8_t* out_px = dst + (y * width + x) * 4;
+                const size_t off = (row + static_cast<size_t>(x)) * 4u;
+                uint8_t* out_px = dst_bits_ + off;
                 if (!cfg_.locked) {
                     out_px[3] = 1;
                 }
@@ -1117,7 +1213,7 @@ private:
                         blend_over(out_px, 0, 0, 0, sa);
                     }
                 }
-                const uint32_t cov = mask[(y * width + x) * 4 + 1];
+                const uint32_t cov = mask_bits_[off + 1u];
                 if (cov > 0) {
                     const uint8_t fa = static_cast<uint8_t>((cov * opacity + 127u) / 255u);
                     blend_over(out_px, cr, cg, cb, fa);
@@ -1140,7 +1236,7 @@ private:
 
         HDC screen_dc = GetDC(nullptr);
         UpdateLayeredWindow(clock_hwnd_, screen_dc, &dst_pt, &wnd_sz,
-                            dst_dc.get(), &src_pt, 0, &blend, ULW_ALPHA);
+                            dst_dc_.get(), &src_pt, 0, &blend, ULW_ALPHA);
         ReleaseDC(nullptr, screen_dc);
     }
 
@@ -1171,7 +1267,11 @@ private:
         }
 
         AppendMenuW(menu.get(), MF_STRING | (cfg_.locked ? MF_CHECKED : 0), IDM_LOCK, L"锁定位置");
-        AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(color_menu.get()), L"字体颜色");
+        if (AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(color_menu.get()), L"字体颜色")) {
+            color_menu.release();  // 所有权已交给父菜单
+        } else {
+            return;
+        }
         AppendMenuW(menu.get(), MF_STRING | (cfg_.autostart ? MF_CHECKED : 0), IDM_AUTOSTART, L"开机启动");
         AppendMenuW(menu.get(), MF_STRING, IDM_OPEN_INI, L"打开配置");
         AppendMenuW(menu.get(), MF_STRING, IDM_RESET_POS, L"重置位置");
@@ -1182,9 +1282,11 @@ private:
         POINT pt{};
         GetCursorPos(&pt);
         SetForegroundWindow(ctrl_hwnd_);
+        in_modal_ = true;
         const UINT cmd = static_cast<UINT>(TrackPopupMenu(
             menu.get(), TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
             pt.x, pt.y, 0, ctrl_hwnd_, nullptr));
+        in_modal_ = false;
         PostMessageW(ctrl_hwnd_, WM_NULL, 0, 0);
 
         if (cmd >= IDM_COLOR_BASE && cmd < IDM_COLOR_BASE + cfg_.colors.size()) {
@@ -1269,7 +1371,7 @@ private:
         switch (msg) {
         case WM_TIMER:
             if (wp == kTimerTick) {
-                check_ini_hot_reload();
+                if (!in_modal_) check_ini_hot_reload();
                 SYSTEMTIME st{};
                 GetLocalTime(&st);
                 if (st.wSecond == last_second_ && st.wMilliseconds >= 940) {
@@ -1369,11 +1471,13 @@ private:
                 ReleaseCapture();
                 POINT cur{};
                 GetCursorPos(&cur);
+                in_modal_ = true;
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(cur.x, cur.y));
+                in_modal_ = false;
                 RECT rc{};
-                if (GetWindowRect(hwnd, &rc)) {
-                    cfg_.anchor_x = rc.right;
-                    cfg_.anchor_y = rc.top;
+                if (IsWindow(hwnd) && !cfg_.locked && GetWindowRect(hwnd, &rc)) {
+                    cfg_.anchor_x = std::clamp(static_cast<int>(rc.right), -32768, 32767);
+                    cfg_.anchor_y = std::clamp(static_cast<int>(rc.top), -32768, 32767);
                     cfg_.has_anchor = true;
                     const std::array<std::pair<std::string_view, std::string>, 2> kv = {{
                         { "anchor_x", std::to_string(cfg_.anchor_x) },
@@ -1424,6 +1528,7 @@ private:
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
 
     UniqueHandle mutex(CreateMutexW(nullptr, FALSE, kMutexName));
