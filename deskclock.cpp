@@ -447,7 +447,7 @@ std::string build_default_ini(const Config& cfg) {
     out += "time_bold=" + std::string(cfg.time_bold ? "1" : "0") + "\r\n";
     out += "line_gap=" + std::to_string(cfg.line_gap) + "\r\n";
     out += "tabular_digits=" + std::string(cfg.tabular_digits ? "1" : "0") + "\r\n";
-    out += "; auto = 关联桌面宿主贴底（Win+D 保留），bottom = 纯贴底\r\n";
+    out += "; auto = 按系统自动分流（Win10 挂载桌面宿主 / Win11 24H2+ 顶层贴底），bottom = 纯贴底\r\n";
     out += "desktop_mode=" + std::string(cfg.desktop_mode == DesktopMode::Bottom ? "bottom" : "auto") + "\r\n";
     if (cfg.has_anchor) {
         out += "anchor_x=" + std::to_string(cfg.anchor_x) + "\r\n";
@@ -729,6 +729,22 @@ HWND find_desktop_owner() {
     return FindWindowW(L"Progman", nullptr);
 }
 
+bool is_progman_noredirection() {
+    HWND progman = GetShellWindow();
+    if (!progman) progman = FindWindowW(L"Progman", nullptr);
+    if (!progman) return false;
+    return (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
+}
+
+bool is_desktop_foreground() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    if (fg == GetShellWindow()) return true;
+    wchar_t cls[64]{};
+    if (GetClassNameW(fg, cls, 64) <= 0) return false;
+    return wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0;
+}
+
 inline void blend_over(uint8_t* dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     if (a == 0) return;
     const uint32_t sr = (static_cast<uint32_t>(r) * a + 127u) / 255u;
@@ -789,6 +805,7 @@ void draw_time_text(HDC dc, int x, int y, std::wstring_view text, bool tabular) 
 class DeskClockApp {
 public:
     explicit DeskClockApp(HINSTANCE inst) : inst_(inst) {}
+    ~DeskClockApp() { update_win_event_hook(false); }
 
     int run(bool shift_held) {
         exe_path_ = get_exe_path();
@@ -803,7 +820,8 @@ public:
             0, 0, 0, 0, nullptr, nullptr, inst_, this);
         if (!ctrl_hwnd_) return 1;
 
-        const bool want_child = (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto);
+        const bool want_child = (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto &&
+                                 !is_progman_noredirection());
         const HWND init_owner = want_child ? find_desktop_owner() : nullptr;
         if (!create_clock_window(init_owner, init_owner != nullptr)) {
             if (!init_owner) return 1;
@@ -835,6 +853,9 @@ private:
     HWND desktop_owner_ = nullptr;
     bool clock_is_child_ = false;
     bool child_mode_failed_ = false;
+    static inline DeskClockApp* s_instance_ = nullptr;
+    HWINEVENTHOOK win_event_hook_ = nullptr;
+    bool last_desktop_active_ = false;
     UINT wm_taskbar_created_ = 0;
     UINT dpi_ = 96;
     WORD last_second_ = 61;
@@ -1014,9 +1035,47 @@ private:
         }
     }
 
+    void sync_popup_zorder(bool force = false) {
+        if (!clock_hwnd_ || !IsWindow(clock_hwnd_) || clock_is_child_ ||
+            !cfg_.locked || cfg_.desktop_mode != DesktopMode::Auto) {
+            return;
+        }
+        const bool desktop_active = is_desktop_foreground();
+        if (!force && desktop_active == last_desktop_active_) return;
+        last_desktop_active_ = desktop_active;
+        SetWindowPos(clock_hwnd_, desktop_active ? HWND_TOP : HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    void update_win_event_hook(bool enable) {
+        if (enable) {
+            if (!win_event_hook_) {
+                s_instance_ = this;
+                win_event_hook_ = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                    nullptr, &DeskClockApp::win_event_proc,
+                    0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            }
+        } else {
+            if (win_event_hook_) {
+                UnhookWinEvent(win_event_hook_);
+                win_event_hook_ = nullptr;
+            }
+            if (s_instance_ == this) s_instance_ = nullptr;
+        }
+    }
+
+    static void CALLBACK win_event_proc(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DWORD, DWORD) {
+        if (event == EVENT_SYSTEM_FOREGROUND && s_instance_) {
+            s_instance_->sync_popup_zorder(true);
+        }
+    }
+
     void apply_window_mode() {
         if (cfg_.locked) {
-            const bool want_child = (cfg_.desktop_mode == DesktopMode::Auto && !child_mode_failed_);
+            const bool want_child = (cfg_.desktop_mode == DesktopMode::Auto &&
+                                     !child_mode_failed_ &&
+                                     !is_progman_noredirection());
             HWND target_parent = want_child ? find_desktop_owner() : nullptr;
             const bool use_child = (target_parent != nullptr);
 
@@ -1045,10 +1104,24 @@ private:
             if (!clock_is_child_) ex_style |= WS_EX_TOOLWINDOW;
             SetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE, ex_style);
 
-            // WS_CHILD 下的 HWND_TOP 仅在桌面宿主内部置顶（位于 SHELLDLL_DefView 上方），不会盖住普通窗口
-            SetWindowPos(clock_hwnd_, clock_is_child_ ? HWND_TOP : HWND_BOTTOM, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+            if (clock_is_child_) {
+                update_win_event_hook(false);
+                // WS_CHILD 下的 HWND_TOP 仅在桌面宿主内部置顶（位于 SHELLDLL_DefView 上方），不会盖住普通窗口
+                SetWindowPos(clock_hwnd_, HWND_TOP, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+            } else if (cfg_.desktop_mode == DesktopMode::Auto) {
+                // Win11 24H2+（Progman 带 WS_EX_NOREDIRECTIONBITMAP）或回退时保持顶层 WS_POPUP
+                SetWindowPos(clock_hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                update_win_event_hook(true);
+                sync_popup_zorder(true);
+            } else {
+                update_win_event_hook(false);
+                SetWindowPos(clock_hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+            }
         } else {
+            update_win_event_hook(false);
             child_mode_failed_ = false;
             const bool need_recreate =
                 !clock_hwnd_ || !IsWindow(clock_hwnd_) ||
@@ -1091,8 +1164,8 @@ private:
         if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) {
             apply_window_mode();
             if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) return;
-        } else if (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto && !child_mode_failed_ &&
-                   (!desktop_owner_ || !IsWindow(desktop_owner_))) {
+        } else if (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto &&
+                   clock_is_child_ && (!desktop_owner_ || !IsWindow(desktop_owner_))) {
             apply_window_mode();
         }
 
@@ -1453,6 +1526,7 @@ private:
                     return 0;
                 }
                 render_clock();
+                if (win_event_hook_) sync_popup_zorder(false);
                 schedule_next_tick();
                 return 0;
             }
@@ -1518,6 +1592,7 @@ private:
         }
 
         case WM_DESTROY:
+            update_win_event_hook(false);
             KillTimer(hwnd, kTimerTick);
             KillTimer(hwnd, kTimerReattach);
             if (tray_added_) {
