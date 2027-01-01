@@ -41,6 +41,8 @@
 
 namespace {
 
+// ==================== 1. 常量与菜单 ID ====================
+
 constexpr wchar_t kCtrlClassName[]  = L"DeskClock_CtrlWindow";
 constexpr wchar_t kClockClassName[] = L"DeskClock_DisplayWindow";
 constexpr wchar_t kMutexName[]      = L"Local\\DeskClock_SingleInstance";
@@ -56,6 +58,12 @@ constexpr UINT_PTR kTimerReattach = 2;
 constexpr UINT kAppIconId     = 1;
 constexpr UINT kTrayIconId    = 1;
 constexpr UINT kMaxColors     = 64;
+constexpr int  kMaxCanvasW    = 2560;
+constexpr int  kMaxCanvasH    = 1024;
+constexpr int  kMinAnchor     = -32768;
+constexpr int  kMaxAnchor     = 32767;
+constexpr LONGLONG kMaxIniBytes = 128 * 1024;
+
 constexpr UINT IDM_LOCK       = 1001;
 constexpr UINT IDM_AUTOSTART  = 1002;
 constexpr UINT IDM_OPEN_INI   = 1003;
@@ -63,6 +71,8 @@ constexpr UINT IDM_RESET_POS  = 1004;
 constexpr UINT IDM_HIDE_TRAY  = 1005;
 constexpr UINT IDM_EXIT       = 1006;
 constexpr UINT IDM_COLOR_BASE = 2000;
+
+// ==================== 2. RAII 句柄封装 ====================
 
 struct UniqueDC {
     HDC h = nullptr;
@@ -161,6 +171,8 @@ struct UniqueHandle {
     HANDLE get() const { return h; }
 };
 
+// ==================== 3. 配置结构与默认预设 ====================
+
 struct ColorPreset {
     std::string name;
     std::wstring wide_name;
@@ -186,8 +198,8 @@ enum class DesktopMode { Auto, Bottom };
 
 struct Config {
     std::wstring font = L"Segoe UI";
-    std::wstring date_font;   // 留空时回退到 font
-    std::wstring time_font;   // 留空时回退到 font
+    std::wstring date_font;   // 留空时回退至 font
+    std::wstring time_font;   // 留空时回退至 font
     std::string color_value = "柔白";
     std::string active_color_name = "柔白";
     uint32_t color_rgb = 0xE5E7EB;
@@ -218,7 +230,7 @@ struct Config {
     std::vector<ColorPreset> colors;
 };
 
-// -------------------- 字符串与编码辅助 --------------------
+// ==================== 4. 字符串、编码与配色解析 ====================
 
 std::wstring utf8_to_wide(std::string_view s) {
     if (s.empty()) return {};
@@ -329,9 +341,10 @@ void resolve_active_color(Config& cfg) {
     cfg.active_color_name = cfg.colors.front().name;
 }
 
-// -------------------- 文件读写与 UTF-8 INI --------------------
+// ==================== 5. 文件读写与 UTF-8 INI ====================
 
 std::wstring get_exe_path() {
+    constexpr size_t kMaxPathLen = 32768;
     std::wstring buf(MAX_PATH, L'\0');
     for (;;) {
         const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
@@ -340,7 +353,8 @@ std::wstring get_exe_path() {
             buf.resize(len);
             return buf;
         }
-        buf.resize(buf.size() * 2);
+        if (buf.size() >= kMaxPathLen) return {};
+        buf.resize(std::min(buf.size() * 2, kMaxPathLen));
     }
 }
 
@@ -363,7 +377,7 @@ bool read_file_bytes(const std::wstring& path, std::string& out) {
     if (h.get() == INVALID_HANDLE_VALUE) return false;
     if (GetFileType(h.get()) != FILE_TYPE_DISK) return false;
     LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h.get(), &sz) || sz.QuadPart < 0 || sz.QuadPart > 128 * 1024) return false;
+    if (!GetFileSizeEx(h.get(), &sz) || sz.QuadPart < 0 || sz.QuadPart > kMaxIniBytes) return false;
     out.resize(static_cast<size_t>(sz.QuadPart));
     if (out.empty()) return true;
     DWORD read = 0;
@@ -430,10 +444,10 @@ std::vector<std::string> split_lines(std::string_view text) {
 std::string build_default_ini(const Config& cfg) {
     std::string out;
     out += "[clock]\r\n";
-    out += "; 当前配色（填 [colors] 中的名称，或直接填 #RRGGBB）\r\n";
+    out += "; [colors] 预设名称或 #RRGGBB\r\n";
     out += "color=" + cfg.color_value + "\r\n";
     out += "font=" + wide_to_utf8(cfg.font) + "\r\n";
-    out += "; 可选：留空时跟随 font，填写后可单独覆盖日期/时间字体\r\n";
+    out += "; 留空时回退至 font\r\n";
     out += "date_font=" + wide_to_utf8(cfg.date_font) + "\r\n";
     out += "time_font=" + wide_to_utf8(cfg.time_font) + "\r\n";
     out += "opacity=" + std::to_string(cfg.opacity) + "\r\n";
@@ -447,7 +461,7 @@ std::string build_default_ini(const Config& cfg) {
     out += "time_bold=" + std::string(cfg.time_bold ? "1" : "0") + "\r\n";
     out += "line_gap=" + std::to_string(cfg.line_gap) + "\r\n";
     out += "tabular_digits=" + std::string(cfg.tabular_digits ? "1" : "0") + "\r\n";
-    out += "; auto = 按系统自动分流（Win10 挂载桌面宿主 / Win11 24H2+ 顶层贴底），bottom = 纯贴底\r\n";
+    out += "; auto: 自动适配桌面层级，bottom: 仅置底\r\n";
     out += "desktop_mode=" + std::string(cfg.desktop_mode == DesktopMode::Bottom ? "bottom" : "auto") + "\r\n";
     if (cfg.has_anchor) {
         out += "anchor_x=" + std::to_string(cfg.anchor_x) + "\r\n";
@@ -457,7 +471,7 @@ std::string build_default_ini(const Config& cfg) {
     out += "show_tray=" + std::string(cfg.show_tray ? "1" : "0") + "\r\n";
     out += "autostart=" + std::string(cfg.autostart ? "1" : "0") + "\r\n";
     out += "\r\n[colors]\r\n";
-    out += "; 新增一行 名称=#RRGGBB 保存后，右键托盘「字体颜色」会自动出现\r\n";
+    out += "; 格式：名称=#RRGGBB\r\n";
     for (const auto& c : kDefaultPresets) {
         out += std::string(c.name) + "=" + format_hex_color(c.rgb) + "\r\n";
     }
@@ -476,6 +490,7 @@ bool update_ini_keys(const std::wstring& path,
         }
         raw = build_default_ini(fallback_cfg);
     }
+
     std::vector<std::string> lines = split_lines(raw);
     if (!lines.empty() && lines.back().empty()) lines.pop_back();
 
@@ -519,7 +534,6 @@ bool update_ini_keys(const std::wstring& path,
         lines.push_back("[" + std::string(section) + "]");
         insert_pos = lines.size();
     }
-
     for (size_t u = 0; u < updates.size(); ++u) {
         if (!applied[u]) {
             lines.insert(lines.begin() + static_cast<ptrdiff_t>(insert_pos),
@@ -537,10 +551,51 @@ bool update_ini_keys(const std::wstring& path,
     return write_file_bytes_atomic(path, out);
 }
 
+void apply_clock_setting(Config& cfg, std::string_view key, std::string_view val,
+                         bool& saw_anchor_x, bool& saw_anchor_y) {
+    if (ascii_iequals(key, "font") && !val.empty()) cfg.font = utf8_to_wide(val);
+    else if (ascii_iequals(key, "date_font")) cfg.date_font = utf8_to_wide(val);
+    else if (ascii_iequals(key, "time_font")) cfg.time_font = utf8_to_wide(val);
+    else if (ascii_iequals(key, "color") && !val.empty()) cfg.color_value = std::string(val);
+    else if (ascii_iequals(key, "opacity")) {
+        if (auto v = parse_int(val)) cfg.opacity = std::clamp(*v, 16, 255);
+    } else if (ascii_iequals(key, "shadow")) {
+        if (auto b = parse_bool(val)) cfg.shadow = *b;
+    } else if (ascii_iequals(key, "date_size")) {
+        if (auto v = parse_int(val)) cfg.date_size = std::clamp(*v, 8, 160);
+    } else if (ascii_iequals(key, "date_bold")) {
+        if (auto b = parse_bool(val)) cfg.date_bold = *b;
+    } else if (ascii_iequals(key, "date_format") && !val.empty()) cfg.date_format = utf8_to_wide(val);
+    else if (ascii_iequals(key, "date_locale") && !val.empty()) cfg.date_locale = utf8_to_wide(val);
+    else if (ascii_iequals(key, "date_offset_x")) {
+        if (auto v = parse_int(val)) cfg.date_offset_x = std::clamp(*v, -400, 400);
+    } else if (ascii_iequals(key, "time_size")) {
+        if (auto v = parse_int(val)) cfg.time_size = std::clamp(*v, 8, 220);
+    } else if (ascii_iequals(key, "time_bold")) {
+        if (auto b = parse_bool(val)) cfg.time_bold = *b;
+    } else if (ascii_iequals(key, "line_gap")) {
+        if (auto v = parse_int(val)) cfg.line_gap = std::clamp(*v, -120, 120);
+    } else if (ascii_iequals(key, "tabular_digits")) {
+        if (auto b = parse_bool(val)) cfg.tabular_digits = *b;
+    } else if (ascii_iequals(key, "desktop_mode")) {
+        cfg.desktop_mode = ascii_iequals(val, "bottom") ? DesktopMode::Bottom : DesktopMode::Auto;
+    } else if (ascii_iequals(key, "anchor_x")) {
+        if (auto v = parse_int(val)) { cfg.anchor_x = std::clamp(*v, kMinAnchor, kMaxAnchor); saw_anchor_x = true; }
+    } else if (ascii_iequals(key, "anchor_y")) {
+        if (auto v = parse_int(val)) { cfg.anchor_y = std::clamp(*v, kMinAnchor, kMaxAnchor); saw_anchor_y = true; }
+    } else if (ascii_iequals(key, "locked")) {
+        if (auto b = parse_bool(val)) cfg.locked = *b;
+    } else if (ascii_iequals(key, "show_tray")) {
+        if (auto b = parse_bool(val)) cfg.show_tray = *b;
+    } else if (ascii_iequals(key, "autostart")) {
+        if (auto b = parse_bool(val)) cfg.autostart = *b;
+    }
+}
+
 Config parse_ini_content(std::string_view raw) {
     Config cfg{};
     cfg.colors.clear();
-    std::string current_section;
+    std::string section;
     bool saw_anchor_x = false;
     bool saw_anchor_y = false;
 
@@ -548,7 +603,7 @@ Config parse_ini_content(std::string_view raw) {
         const std::string_view t = trim_ascii(line);
         if (t.empty() || t.starts_with(';') || t.starts_with('#')) continue;
         if (t.starts_with('[') && t.ends_with(']')) {
-            current_section = std::string(trim_ascii(t.substr(1, t.size() - 2)));
+            section = std::string(trim_ascii(t.substr(1, t.size() - 2)));
             continue;
         }
         const size_t eq = t.find('=');
@@ -556,53 +611,14 @@ Config parse_ini_content(std::string_view raw) {
         const std::string_view key = trim_ascii(t.substr(0, eq));
         const std::string_view val = trim_ascii(t.substr(eq + 1));
 
-        if (ascii_iequals(current_section, "colors")) {
+        if (ascii_iequals(section, "colors")) {
             if (cfg.colors.size() < kMaxColors && !key.empty()) {
                 if (const auto rgb = parse_hex_color(val)) {
                     cfg.colors.push_back({ std::string(key), utf8_to_wide(key), *rgb });
                 }
             }
-            continue;
-        }
-
-        if (!ascii_iequals(current_section, "clock")) continue;
-
-        if (ascii_iequals(key, "font") && !val.empty()) cfg.font = utf8_to_wide(val);
-        else if (ascii_iequals(key, "date_font")) cfg.date_font = utf8_to_wide(val);
-        else if (ascii_iequals(key, "time_font")) cfg.time_font = utf8_to_wide(val);
-        else if (ascii_iequals(key, "color") && !val.empty()) cfg.color_value = std::string(val);
-        else if (ascii_iequals(key, "opacity")) {
-            if (auto v = parse_int(val)) cfg.opacity = std::clamp(*v, 16, 255);
-        } else if (ascii_iequals(key, "shadow")) {
-            if (auto b = parse_bool(val)) cfg.shadow = *b;
-        } else if (ascii_iequals(key, "date_size")) {
-            if (auto v = parse_int(val)) cfg.date_size = std::clamp(*v, 8, 160);
-        } else if (ascii_iequals(key, "date_bold")) {
-            if (auto b = parse_bool(val)) cfg.date_bold = *b;
-        } else if (ascii_iequals(key, "date_format") && !val.empty()) cfg.date_format = utf8_to_wide(val);
-        else if (ascii_iequals(key, "date_locale") && !val.empty()) cfg.date_locale = utf8_to_wide(val);
-        else if (ascii_iequals(key, "date_offset_x")) {
-            if (auto v = parse_int(val)) cfg.date_offset_x = std::clamp(*v, -400, 400);
-        } else if (ascii_iequals(key, "time_size")) {
-            if (auto v = parse_int(val)) cfg.time_size = std::clamp(*v, 8, 220);
-        } else if (ascii_iequals(key, "time_bold")) {
-            if (auto b = parse_bool(val)) cfg.time_bold = *b;
-        } else if (ascii_iequals(key, "line_gap")) {
-            if (auto v = parse_int(val)) cfg.line_gap = std::clamp(*v, -120, 120);
-        } else if (ascii_iequals(key, "tabular_digits")) {
-            if (auto b = parse_bool(val)) cfg.tabular_digits = *b;
-        } else if (ascii_iequals(key, "desktop_mode")) {
-            cfg.desktop_mode = ascii_iequals(val, "bottom") ? DesktopMode::Bottom : DesktopMode::Auto;
-        } else if (ascii_iequals(key, "anchor_x")) {
-            if (auto v = parse_int(val)) { cfg.anchor_x = std::clamp(*v, -32768, 32767); saw_anchor_x = true; }
-        } else if (ascii_iequals(key, "anchor_y")) {
-            if (auto v = parse_int(val)) { cfg.anchor_y = std::clamp(*v, -32768, 32767); saw_anchor_y = true; }
-        } else if (ascii_iequals(key, "locked")) {
-            if (auto b = parse_bool(val)) cfg.locked = *b;
-        } else if (ascii_iequals(key, "show_tray")) {
-            if (auto b = parse_bool(val)) cfg.show_tray = *b;
-        } else if (ascii_iequals(key, "autostart")) {
-            if (auto b = parse_bool(val)) cfg.autostart = *b;
+        } else if (ascii_iequals(section, "clock")) {
+            apply_clock_setting(cfg, key, val, saw_anchor_x, saw_anchor_y);
         }
     }
 
@@ -612,7 +628,7 @@ Config parse_ini_content(std::string_view raw) {
     return cfg;
 }
 
-// -------------------- 系统辅助（DPI、屏幕、自启、桌面宿主、图标） --------------------
+// ==================== 6. 系统探测与 Win32 辅助 ====================
 
 UINT get_window_dpi(HWND hwnd) {
     using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
@@ -637,9 +653,7 @@ HICON load_tray_icon(HINSTANCE inst, UINT dpi) {
         GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetSystemMetricsForDpi"));
 
     int size = fn ? fn(SM_CXSMICON, dpi) : 0;
-    if (size <= 0) {
-        size = MulDiv(16, static_cast<int>(dpi), 96);
-    }
+    if (size <= 0) size = MulDiv(16, static_cast<int>(dpi), 96);
     size = std::max(16, size);
 
     if (HICON h = static_cast<HICON>(LoadImageW(
@@ -664,8 +678,8 @@ void compute_default_anchor(UINT dpi, int& out_x, int& out_y) {
 }
 
 bool is_anchor_on_screen(int ax, int ay) {
-    ax = std::clamp(ax, -32768, 32767);
-    ay = std::clamp(ay, -32768, 32767);
+    ax = std::clamp(ax, kMinAnchor, kMaxAnchor);
+    ay = std::clamp(ay, kMinAnchor, kMaxAnchor);
     const POINT p{ ax - 16, ay + 16 };
     return MonitorFromPoint(p, MONITOR_DEFAULTTONULL) != nullptr;
 }
@@ -679,27 +693,29 @@ void sync_autostart_registry(bool enabled, const std::wstring& exe_path) {
         return;
     }
     UniqueKey key(raw);
-    if (enabled) {
-        const std::wstring target = L"\"" + exe_path + L"\"";
-        std::wstring cur(target.size() + 2, L'\0');
-        DWORD size = static_cast<DWORD>((cur.size() - 1) * sizeof(wchar_t));
-        DWORD type = 0;
-        const LSTATUS st = RegQueryValueExW(
-            key.get(), kRunRegValue, nullptr, &type,
-            reinterpret_cast<LPBYTE>(cur.data()), &size);
-        bool same = false;
-        if (st == ERROR_SUCCESS && type == REG_SZ && (size % sizeof(wchar_t)) == 0) {
-            size_t chars = size / sizeof(wchar_t);
-            if (chars > 0 && cur[chars - 1] == L'\0') --chars;
-            same = (std::wstring_view(cur.data(), chars) == target);
-        }
-        if (!same) {
-            RegSetValueExW(key.get(), kRunRegValue, 0, REG_SZ,
-                           reinterpret_cast<const BYTE*>(target.c_str()),
-                           static_cast<DWORD>((target.size() + 1) * sizeof(wchar_t)));
-        }
-    } else {
+    if (!enabled) {
         RegDeleteValueW(key.get(), kRunRegValue);
+        return;
+    }
+
+    const std::wstring target = L"\"" + exe_path + L"\"";
+    std::wstring cur(target.size() + 2, L'\0');
+    DWORD size = static_cast<DWORD>((cur.size() - 1) * sizeof(wchar_t));
+    DWORD type = 0;
+    const LSTATUS st = RegQueryValueExW(
+        key.get(), kRunRegValue, nullptr, &type,
+        reinterpret_cast<LPBYTE>(cur.data()), &size);
+
+    bool same = false;
+    if (st == ERROR_SUCCESS && type == REG_SZ && (size % sizeof(wchar_t)) == 0) {
+        size_t chars = size / sizeof(wchar_t);
+        if (chars > 0 && cur[chars - 1] == L'\0') --chars;
+        same = (std::wstring_view(cur.data(), chars) == target);
+    }
+    if (!same) {
+        RegSetValueExW(key.get(), kRunRegValue, 0, REG_SZ,
+                       reinterpret_cast<const BYTE*>(target.c_str()),
+                       static_cast<DWORD>((target.size() + 1) * sizeof(wchar_t)));
     }
 }
 
@@ -713,14 +729,10 @@ BOOL CALLBACK find_shell_view_host_cb(HWND hwnd, LPARAM lparam) {
 
 HWND find_desktop_owner() {
     if (HWND shell = GetShellWindow()) {
-        if (FindWindowExW(shell, nullptr, L"SHELLDLL_DefView", nullptr)) {
-            return shell;
-        }
+        if (FindWindowExW(shell, nullptr, L"SHELLDLL_DefView", nullptr)) return shell;
     }
     if (HWND progman = FindWindowW(L"Progman", nullptr)) {
-        if (FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) {
-            return progman;
-        }
+        if (FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) return progman;
     }
     HWND host = nullptr;
     EnumWindows(find_shell_view_host_cb, reinterpret_cast<LPARAM>(&host));
@@ -744,6 +756,29 @@ bool is_desktop_foreground() {
     if (GetClassNameW(fg, cls, 64) <= 0) return false;
     return wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0;
 }
+
+void format_clock_text(const Config& cfg,
+                       SYSTEMTIME& out_st,
+                       std::array<wchar_t, 128>& date_buf,
+                       std::array<wchar_t, 32>& time_buf) {
+    GetLocalTime(&out_st);
+    swprintf_s(time_buf.data(), time_buf.size(), L"%02u:%02u:%02u",
+               out_st.wHour, out_st.wMinute, out_st.wSecond);
+
+    int dlen = GetDateFormatEx(cfg.date_locale.c_str(), 0, &out_st,
+                               cfg.date_format.c_str(),
+                               date_buf.data(), static_cast<int>(date_buf.size()), nullptr);
+    if (dlen <= 0) {
+        dlen = GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &out_st,
+                               cfg.date_format.c_str(),
+                               date_buf.data(), static_cast<int>(date_buf.size()), nullptr);
+    }
+    if (dlen <= 0) {
+        swprintf_s(date_buf.data(), date_buf.size(), L"%02u/%02u", out_st.wMonth, out_st.wDay);
+    }
+}
+
+// ==================== 7. 绘制原语与渲染缓存 ====================
 
 inline void blend_over(uint8_t* dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     if (a == 0) return;
@@ -790,8 +825,7 @@ void draw_time_text(HDC dc, int x, int y, std::wstring_view text, bool tabular) 
         SIZE sz{};
         GetTextExtentPoint32W(dc, &ch, 1, &sz);
         if (ch >= L'0' && ch <= L'9') {
-            const int dx = (digit_sz.cx - sz.cx) / 2;
-            TextOutW(dc, cur_x + dx, y, &ch, 1);
+            TextOutW(dc, cur_x + (digit_sz.cx - sz.cx) / 2, y, &ch, 1);
             cur_x += digit_sz.cx;
         } else {
             TextOutW(dc, cur_x, y, &ch, 1);
@@ -800,7 +834,245 @@ void draw_time_text(HDC dc, int x, int y, std::wstring_view text, bool tabular) 
     }
 }
 
-// -------------------- 主应用控制器 --------------------
+struct ClockLayout {
+    int width = 16;
+    int height = 16;
+    int date_x = 0;
+    int date_y = 0;
+    int time_x = 0;
+    int time_y = 0;
+    bool draw_shadow = false;
+    int shadow_off = 0;
+    uint8_t cr = 255;
+    uint8_t cg = 255;
+    uint8_t cb = 255;
+};
+
+class ClockRenderer {
+public:
+    template <typename PresentFn>
+    void render_and_present(const Config& cfg, UINT dpi,
+                            std::wstring_view date_text,
+                            std::wstring_view time_text,
+                            PresentFn&& on_present) {
+        const int dpi_i = static_cast<int>(dpi);
+        if (!ensure_resources(cfg, dpi_i)) return;
+
+        const ClockLayout layout = compute_layout(cfg, dpi_i, date_text, time_text);
+        if (!ensure_buffers(layout.width, layout.height)) return;
+
+        // 保持位图选中状态直到 on_present() 完成 UpdateLayeredWindow
+        SelectGuard gm(mask_dc_.get(), mask_bmp_.as<HBITMAP>());
+        SelectGuard gd(dst_dc_.get(), dst_bmp_.as<HBITMAP>());
+        compose_pixels(cfg, layout, date_text, time_text);
+        on_present(dst_dc_.get(), layout.width, layout.height);
+    }
+
+private:
+    // 成员按 DC → 位图/字体顺序声明，确保逆序析构时先释放 GDI 对象
+    UniqueDC measure_dc_{};
+    UniqueDC mask_dc_{};
+    UniqueDC dst_dc_{};
+
+    UniqueGdiObj mask_bmp_{};
+    UniqueGdiObj dst_bmp_{};
+    uint8_t* mask_bits_ = nullptr;
+    uint8_t* dst_bits_ = nullptr;
+    int cached_w_ = 0;
+    int cached_h_ = 0;
+
+    UniqueGdiObj date_font_{};
+    UniqueGdiObj time_font_{};
+    std::wstring cached_date_font_name_;
+    std::wstring cached_time_font_name_;
+    int cached_date_px_ = 0;
+    int cached_time_px_ = 0;
+    bool cached_date_bold_ = false;
+    bool cached_time_bold_ = false;
+
+    static bool update_font(UniqueGdiObj& slot, std::wstring& cached_name,
+                            int& cached_px, bool& cached_bold,
+                            const wchar_t* name, int px, bool bold) {
+        if (slot.as<HFONT>() && cached_px == px && cached_bold == bold && cached_name == name) {
+            return true;
+        }
+        UniqueGdiObj next(CreateFontW(
+            px, 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+            name));
+        if (!next.as<HFONT>()) return false;
+        slot = std::move(next);
+        cached_name = name;
+        cached_px = px;
+        cached_bold = bold;
+        return true;
+    }
+
+    bool ensure_resources(const Config& cfg, int dpi) {
+        const wchar_t* date_name = cfg.date_font.empty() ? cfg.font.c_str() : cfg.date_font.c_str();
+        const wchar_t* time_name = cfg.time_font.empty() ? cfg.font.c_str() : cfg.time_font.c_str();
+        const int date_px = -MulDiv(cfg.date_size, dpi, 72);
+        const int time_px = -MulDiv(cfg.time_size, dpi, 72);
+
+        if (!update_font(date_font_, cached_date_font_name_, cached_date_px_, cached_date_bold_,
+                         date_name, date_px, cfg.date_bold)) {
+            return false;
+        }
+        if (!update_font(time_font_, cached_time_font_name_, cached_time_px_, cached_time_bold_,
+                         time_name, time_px, cfg.time_bold)) {
+            return false;
+        }
+
+        if (!measure_dc_.get()) measure_dc_ = UniqueDC(CreateCompatibleDC(nullptr));
+        if (!mask_dc_.get()) mask_dc_ = UniqueDC(CreateCompatibleDC(nullptr));
+        if (!dst_dc_.get()) dst_dc_ = UniqueDC(CreateCompatibleDC(nullptr));
+        return measure_dc_.get() && mask_dc_.get() && dst_dc_.get();
+    }
+
+    ClockLayout compute_layout(const Config& cfg, int dpi,
+                               std::wstring_view date_text,
+                               std::wstring_view time_text) {
+        SIZE date_sz{};
+        {
+            SelectGuard g(measure_dc_.get(), date_font_.as<HFONT>());
+            GetTextExtentPoint32W(measure_dc_.get(), date_text.data(),
+                                  static_cast<int>(date_text.size()), &date_sz);
+        }
+
+        int time_w = 0;
+        int time_h = 0;
+        {
+            SelectGuard g(measure_dc_.get(), time_font_.as<HFONT>());
+            TEXTMETRICW tm{};
+            GetTextMetricsW(measure_dc_.get(), &tm);
+            time_w = measure_time_width(measure_dc_.get(), time_text, cfg.tabular_digits);
+            time_h = tm.tmHeight;
+        }
+
+        ClockLayout layout{};
+        layout.cr = static_cast<uint8_t>((cfg.color_rgb >> 16) & 0xFF);
+        layout.cg = static_cast<uint8_t>((cfg.color_rgb >> 8) & 0xFF);
+        layout.cb = static_cast<uint8_t>(cfg.color_rgb & 0xFF);
+
+        const double luma = 0.299 * layout.cr + 0.587 * layout.cg + 0.114 * layout.cb;
+        layout.draw_shadow = cfg.shadow && luma >= 128.0;
+        layout.shadow_off = layout.draw_shadow ? std::max(1, MulDiv(2, dpi, 96)) : 0;
+        const int shadow_pad = layout.draw_shadow ? (layout.shadow_off + 2) : 0;
+
+        const int pad_x = std::max(4, MulDiv(10, dpi, 96));
+        const int pad_y = std::max(4, MulDiv(6, dpi, 96));
+        const int gap_px = MulDiv(cfg.line_gap, dpi, 96);
+        const int date_dx = MulDiv(cfg.date_offset_x, dpi, 96);
+
+        const int min_x = std::min(-time_w, date_dx - static_cast<int>(date_sz.cx));
+        const int max_x = std::max(0, date_dx);
+        const int origin_x = pad_x - min_x;
+        layout.width = std::clamp((max_x - min_x) + pad_x * 2 + shadow_pad, 16, kMaxCanvasW);
+        layout.date_x = origin_x + date_dx - static_cast<int>(date_sz.cx);
+        layout.time_x = origin_x - time_w;
+
+        const int raw_time_y = pad_y + static_cast<int>(date_sz.cy) + gap_px;
+        const int top_shift = (raw_time_y < pad_y) ? (pad_y - raw_time_y) : 0;
+        layout.date_y = pad_y + top_shift;
+        layout.time_y = raw_time_y + top_shift;
+        layout.height = std::clamp(
+            std::max(layout.date_y + static_cast<int>(date_sz.cy), layout.time_y + time_h) + pad_y + shadow_pad,
+            16, kMaxCanvasH);
+        return layout;
+    }
+
+    bool ensure_buffers(int width, int height) {
+        const bool need_alloc =
+            !mask_bmp_.as<HBITMAP>() || !dst_bmp_.as<HBITMAP>() || !mask_bits_ || !dst_bits_ ||
+            width > cached_w_ || height > cached_h_ ||
+            static_cast<size_t>(cached_w_) * static_cast<size_t>(cached_h_) >
+                static_cast<size_t>(width) * static_cast<size_t>(height) * 2u;
+        if (!need_alloc) return true;
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = width;
+        bmi.bmiHeader.biHeight = -height;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* m_raw = nullptr;
+        void* d_raw = nullptr;
+        UniqueGdiObj m_bmp(CreateDIBSection(mask_dc_.get(), &bmi, DIB_RGB_COLORS, &m_raw, nullptr, 0));
+        UniqueGdiObj d_bmp(CreateDIBSection(dst_dc_.get(), &bmi, DIB_RGB_COLORS, &d_raw, nullptr, 0));
+        if (!m_bmp.as<HBITMAP>() || !d_bmp.as<HBITMAP>() || !m_raw || !d_raw) return false;
+
+        mask_bmp_ = std::move(m_bmp);
+        dst_bmp_ = std::move(d_bmp);
+        mask_bits_ = static_cast<uint8_t*>(m_raw);
+        dst_bits_ = static_cast<uint8_t*>(d_raw);
+        cached_w_ = width;
+        cached_h_ = height;
+        return true;
+    }
+
+    void compose_pixels(const Config& cfg, const ClockLayout& layout,
+                        std::wstring_view date_text, std::wstring_view time_text) {
+        const size_t stride = static_cast<size_t>(cached_w_);
+        const size_t active_bytes = stride * static_cast<size_t>(layout.height) * 4u;
+        std::memset(mask_bits_, 0, active_bytes);
+        std::memset(dst_bits_, 0, active_bytes);
+
+        SetBkMode(mask_dc_.get(), TRANSPARENT);
+        SetTextColor(mask_dc_.get(), RGB(255, 255, 255));
+        {
+            SelectGuard gf(mask_dc_.get(), date_font_.as<HFONT>());
+            TextOutW(mask_dc_.get(), layout.date_x, layout.date_y,
+                     date_text.data(), static_cast<int>(date_text.size()));
+        }
+        {
+            SelectGuard gf(mask_dc_.get(), time_font_.as<HFONT>());
+            draw_time_text(mask_dc_.get(), layout.time_x, layout.time_y, time_text, cfg.tabular_digits);
+        }
+        GdiFlush();
+
+        const uint32_t opacity = static_cast<uint32_t>(std::clamp(cfg.opacity, 16, 255));
+        auto sample_mask = [&](int x, int y) -> uint32_t {
+            if (x < 0 || y < 0 || x >= layout.width || y >= layout.height) return 0;
+            return mask_bits_[(static_cast<size_t>(y) * stride + static_cast<size_t>(x)) * 4u + 1u];
+        };
+
+        for (int y = 0; y < layout.height; ++y) {
+            const size_t row = static_cast<size_t>(y) * stride;
+            for (int x = 0; x < layout.width; ++x) {
+                const size_t off = (row + static_cast<size_t>(x)) * 4u;
+                uint8_t* out_px = dst_bits_ + off;
+                if (!cfg.locked) out_px[3] = 1;
+
+                if (layout.draw_shadow) {
+                    const int sx = x - layout.shadow_off;
+                    const int sy = y - layout.shadow_off;
+                    const uint32_t blurred = (sample_mask(sx, sy) * 4u +
+                                              sample_mask(sx - 1, sy) + sample_mask(sx + 1, sy) +
+                                              sample_mask(sx, sy - 1) + sample_mask(sx, sy + 1)) / 8u;
+                    if (blurred > 0) {
+                        const uint8_t sa = static_cast<uint8_t>((blurred * 95u * opacity) / (255u * 255u));
+                        blend_over(out_px, 0, 0, 0, sa);
+                    }
+                }
+                const uint32_t cov = mask_bits_[off + 1u];
+                if (cov > 0) {
+                    const uint8_t fa = static_cast<uint8_t>((cov * opacity + 127u) / 255u);
+                    blend_over(out_px, layout.cr, layout.cg, layout.cb, fa);
+                }
+                if (!cfg.locked &&
+                    (x == 0 || x == layout.width - 1 || y == 0 || y == layout.height - 1) &&
+                    ((x + y) / 5) % 2 == 0) {
+                    blend_over(out_px, 255, 255, 255, 115);
+                }
+            }
+        }
+    }
+};
+
+// ==================== 8. 主应用控制器 ====================
 
 class DeskClockApp {
 public:
@@ -822,13 +1094,8 @@ public:
 
         const bool want_child = (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto &&
                                  !is_progman_noredirection());
-        const HWND init_owner = want_child ? find_desktop_owner() : nullptr;
-        if (!create_clock_window(init_owner, init_owner != nullptr)) {
-            if (!init_owner) return 1;
-            child_mode_failed_ = true;
-            if (!create_clock_window(nullptr, false)) return 1;
-        }
-        desktop_owner_ = clock_is_child_ ? init_owner : nullptr;
+        HWND init_owner = want_child ? find_desktop_owner() : nullptr;
+        if (!ensure_clock_window(init_owner, init_owner != nullptr)) return 1;
 
         dpi_ = get_window_dpi(clock_hwnd_);
         tray_icon_ = UniqueIcon(load_tray_icon(inst_, get_window_dpi(ctrl_hwnd_)));
@@ -847,59 +1114,33 @@ public:
     }
 
 private:
+    static inline DeskClockApp* s_instance_ = nullptr;
+
     HINSTANCE inst_ = nullptr;
     HWND ctrl_hwnd_ = nullptr;
     HWND clock_hwnd_ = nullptr;
     HWND desktop_owner_ = nullptr;
+    HWINEVENTHOOK win_event_hook_ = nullptr;
+
     bool clock_is_child_ = false;
     bool child_mode_failed_ = false;
-    static inline DeskClockApp* s_instance_ = nullptr;
-    HWINEVENTHOOK win_event_hook_ = nullptr;
     bool last_desktop_active_ = false;
+    bool tray_added_ = false;
+    bool has_mtime_ = false;
+    bool in_modal_ = false;
+
     UINT wm_taskbar_created_ = 0;
     UINT dpi_ = 96;
     WORD last_second_ = 61;
-    bool tray_added_ = false;
-    bool has_mtime_ = false;
     FILETIME last_mtime_{};
 
     std::wstring exe_path_;
     std::wstring ini_path_;
     Config cfg_{};
     UniqueIcon tray_icon_{};
-    bool in_modal_ = false;
+    ClockRenderer renderer_{};
 
-    UniqueDC measure_dc_{};
-    UniqueDC mask_dc_{};
-    UniqueDC dst_dc_{};
-    UniqueGdiObj mask_bmp_{};
-    UniqueGdiObj dst_bmp_{};
-    uint8_t* mask_bits_ = nullptr;
-    uint8_t* dst_bits_ = nullptr;
-    int cached_w_ = 0;
-    int cached_h_ = 0;
-
-    UniqueGdiObj date_font_{};
-    UniqueGdiObj time_font_{};
-    std::wstring cached_date_font_name_;
-    std::wstring cached_time_font_name_;
-    int cached_date_px_ = 0;
-    int cached_time_px_ = 0;
-    bool cached_date_bold_ = false;
-    bool cached_time_bold_ = false;
-
-    bool create_clock_window(HWND parent = nullptr, bool as_child = false) {
-        const DWORD style = as_child ? (WS_CHILD | WS_VISIBLE) : WS_POPUP;
-        const DWORD ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE |
-                               (as_child ? WS_EX_TRANSPARENT
-                                         : (WS_EX_TOOLWINDOW | (cfg_.locked ? WS_EX_TRANSPARENT : 0)));
-        clock_hwnd_ = CreateWindowExW(
-            ex_style, kClockClassName, L"DeskClock", style,
-            0, 0, 100, 50, parent, nullptr, inst_, this);
-        if (!clock_hwnd_) return false;
-        clock_is_child_ = as_child;
-        return true;
-    }
+    // --- 配置与持久化 ---
 
     void refresh_mtime() {
         has_mtime_ = get_file_mtime(ini_path_, last_mtime_);
@@ -909,6 +1150,14 @@ private:
         if (update_ini_keys(ini_path_, "clock", updates, cfg_)) {
             refresh_mtime();
         }
+    }
+
+    void persist_anchor() {
+        const std::array<std::pair<std::string_view, std::string>, 2> kv = {{
+            { "anchor_x", std::to_string(cfg_.anchor_x) },
+            { "anchor_y", std::to_string(cfg_.anchor_y) },
+        }};
+        persist_keys(kv);
     }
 
     void ensure_ini_exists() {
@@ -983,18 +1232,16 @@ private:
         cfg_ = std::move(next);
         ensure_anchor_valid();
 
-        if (cfg_.autostart != old_autostart) {
-            sync_autostart_registry(cfg_.autostart, exe_path_);
-        }
-        if (cfg_.show_tray != old_show_tray) {
-            sync_tray_icon();
-        }
+        if (cfg_.autostart != old_autostart) sync_autostart_registry(cfg_.autostart, exe_path_);
+        if (cfg_.show_tray != old_show_tray) sync_tray_icon();
         if (cfg_.locked != old_locked || cfg_.desktop_mode != old_mode) {
             if (cfg_.desktop_mode != old_mode) child_mode_failed_ = false;
             apply_window_mode();
         }
         render_clock();
     }
+
+    // --- 窗口创建、桌面层级与钩子 ---
 
     bool register_classes() {
         WNDCLASSEXW ctrl{};
@@ -1014,25 +1261,43 @@ private:
         return true;
     }
 
-    void sync_tray_icon() {
-        NOTIFYICONDATAW nid{};
-        nid.cbSize = sizeof(nid);
-        nid.hWnd = ctrl_hwnd_;
-        nid.uID = kTrayIconId;
-        if (cfg_.show_tray) {
-            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            nid.uCallbackMessage = WM_APP_TRAY;
-            nid.hIcon = tray_icon_.get();
-            wcscpy_s(nid.szTip, L"DeskClock");
-            if (tray_added_) {
-                Shell_NotifyIconW(NIM_MODIFY, &nid);
-            } else {
-                tray_added_ = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
-            }
-        } else if (tray_added_) {
-            Shell_NotifyIconW(NIM_DELETE, &nid);
-            tray_added_ = false;
+    bool create_clock_window(HWND parent, bool as_child) {
+        const DWORD style = as_child ? (WS_CHILD | WS_VISIBLE) : WS_POPUP;
+        const DWORD ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE |
+                               (as_child ? WS_EX_TRANSPARENT
+                                         : (WS_EX_TOOLWINDOW | (cfg_.locked ? WS_EX_TRANSPARENT : 0)));
+        clock_hwnd_ = CreateWindowExW(
+            ex_style, kClockClassName, L"DeskClock", style,
+            0, 0, 100, 50, parent, nullptr, inst_, this);
+        if (!clock_hwnd_) return false;
+        clock_is_child_ = as_child;
+        return true;
+    }
+
+    bool ensure_clock_window(HWND target_parent, bool use_child) {
+        const bool need_recreate =
+            !clock_hwnd_ || !IsWindow(clock_hwnd_) ||
+            clock_is_child_ != use_child ||
+            (use_child && GetParent(clock_hwnd_) != target_parent) ||
+            (!use_child && !cfg_.locked && GetWindow(clock_hwnd_, GW_OWNER) != nullptr);
+        if (!need_recreate) {
+            desktop_owner_ = clock_is_child_ ? target_parent : nullptr;
+            return true;
         }
+
+        if (clock_hwnd_ && IsWindow(clock_hwnd_)) DestroyWindow(clock_hwnd_);
+        clock_hwnd_ = nullptr;
+        clock_is_child_ = false;
+        if (!create_clock_window(target_parent, use_child)) {
+            if (use_child) child_mode_failed_ = true;
+            if (!use_child || !create_clock_window(nullptr, false)) {
+                desktop_owner_ = nullptr;
+                return false;
+            }
+        }
+        desktop_owner_ = clock_is_child_ ? target_parent : nullptr;
+        dpi_ = get_window_dpi(clock_hwnd_);
+        return true;
     }
 
     void sync_popup_zorder(bool force = false) {
@@ -1072,71 +1337,10 @@ private:
     }
 
     void apply_window_mode() {
-        if (cfg_.locked) {
-            const bool want_child = (cfg_.desktop_mode == DesktopMode::Auto &&
-                                     !child_mode_failed_ &&
-                                     !is_progman_noredirection());
-            HWND target_parent = want_child ? find_desktop_owner() : nullptr;
-            const bool use_child = (target_parent != nullptr);
-
-            const bool need_recreate =
-                !clock_hwnd_ || !IsWindow(clock_hwnd_) ||
-                clock_is_child_ != use_child ||
-                (use_child && GetParent(clock_hwnd_) != target_parent);
-
-            if (need_recreate) {
-                if (clock_hwnd_ && IsWindow(clock_hwnd_)) {
-                    DestroyWindow(clock_hwnd_);
-                }
-                clock_hwnd_ = nullptr;
-                clock_is_child_ = false;
-                if (!create_clock_window(target_parent, use_child)) {
-                    if (use_child) child_mode_failed_ = true;
-                    target_parent = nullptr;
-                    if (!create_clock_window(nullptr, false)) return;
-                }
-                dpi_ = get_window_dpi(clock_hwnd_);
-            }
-            desktop_owner_ = clock_is_child_ ? target_parent : nullptr;
-
-            LONG_PTR ex_style = GetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE);
-            ex_style |= (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
-            if (!clock_is_child_) ex_style |= WS_EX_TOOLWINDOW;
-            SetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE, ex_style);
-
-            if (clock_is_child_) {
-                update_win_event_hook(false);
-                // WS_CHILD 下的 HWND_TOP 仅在桌面宿主内部置顶（位于 SHELLDLL_DefView 上方），不会盖住普通窗口
-                SetWindowPos(clock_hwnd_, HWND_TOP, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-            } else if (cfg_.desktop_mode == DesktopMode::Auto) {
-                // Win11 24H2+（Progman 带 WS_EX_NOREDIRECTIONBITMAP）或回退时保持顶层 WS_POPUP
-                SetWindowPos(clock_hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-                update_win_event_hook(true);
-                sync_popup_zorder(true);
-            } else {
-                update_win_event_hook(false);
-                SetWindowPos(clock_hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-            }
-        } else {
+        if (!cfg_.locked) {
             update_win_event_hook(false);
             child_mode_failed_ = false;
-            const bool need_recreate =
-                !clock_hwnd_ || !IsWindow(clock_hwnd_) ||
-                clock_is_child_ || GetWindow(clock_hwnd_, GW_OWNER) != nullptr;
-
-            if (need_recreate) {
-                if (clock_hwnd_ && IsWindow(clock_hwnd_)) {
-                    DestroyWindow(clock_hwnd_);
-                }
-                clock_hwnd_ = nullptr;
-                clock_is_child_ = false;
-                if (!create_clock_window(nullptr, false)) return;
-                dpi_ = get_window_dpi(clock_hwnd_);
-            }
-            desktop_owner_ = nullptr;
+            if (!ensure_clock_window(nullptr, false)) return;
 
             LONG_PTR ex_style = GetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE);
             ex_style |= (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
@@ -1144,219 +1348,42 @@ private:
             SetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE, ex_style);
             SetWindowPos(clock_hwnd_, HWND_TOP, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+            return;
+        }
+
+        const bool want_child = (cfg_.desktop_mode == DesktopMode::Auto &&
+                                 !child_mode_failed_ &&
+                                 !is_progman_noredirection());
+        HWND target_parent = want_child ? find_desktop_owner() : nullptr;
+        if (!ensure_clock_window(target_parent, target_parent != nullptr)) return;
+
+        LONG_PTR ex_style = GetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE);
+        ex_style |= (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+        if (!clock_is_child_) ex_style |= WS_EX_TOOLWINDOW;
+        SetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE, ex_style);
+
+        if (clock_is_child_) {
+            update_win_event_hook(false);
+            // WS_CHILD 下的 HWND_TOP 仅在桌面宿主内部置顶（位于 SHELLDLL_DefView 上方）
+            SetWindowPos(clock_hwnd_, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        } else if (cfg_.desktop_mode == DesktopMode::Auto) {
+            // Win11 24H2+（Progman 带 WS_EX_NOREDIRECTIONBITMAP）或回退时保持顶层 WS_POPUP
+            SetWindowPos(clock_hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+            update_win_event_hook(true);
+            sync_popup_zorder(true);
+        } else {
+            update_win_event_hook(false);
+            SetWindowPos(clock_hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         }
     }
 
-    void toggle_tray_visibility() {
-        cfg_.show_tray = !cfg_.show_tray;
-        if (!cfg_.show_tray) cfg_.locked = true;
-        const std::array<std::pair<std::string_view, std::string>, 2> kv = {{
-            { "show_tray", cfg_.show_tray ? "1" : "0" },
-            { "locked", cfg_.locked ? "1" : "0" },
-        }};
-        persist_keys(kv);
-        sync_tray_icon();
-        apply_window_mode();
-        render_clock();
-    }
+    // --- 渲染提交与定时器 ---
 
-    void render_clock() {
-        if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) {
-            apply_window_mode();
-            if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) return;
-        } else if (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto &&
-                   clock_is_child_ && (!desktop_owner_ || !IsWindow(desktop_owner_))) {
-            apply_window_mode();
-        }
-
-        SYSTEMTIME st{};
-        GetLocalTime(&st);
-        last_second_ = st.wSecond;
-
-        wchar_t time_buf[32]{};
-        swprintf_s(time_buf, L"%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
-
-        wchar_t date_buf[128]{};
-        int dlen = GetDateFormatEx(cfg_.date_locale.c_str(), 0, &st,
-                                   cfg_.date_format.c_str(), date_buf, 128, nullptr);
-        if (dlen <= 0) {
-            dlen = GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st,
-                                   cfg_.date_format.c_str(), date_buf, 128, nullptr);
-        }
-        if (dlen <= 0) {
-            swprintf_s(date_buf, L"%02u/%02u", st.wMonth, st.wDay);
-        }
-
-        const int dpi = static_cast<int>(dpi_);
-        const int date_px = -MulDiv(cfg_.date_size, dpi, 72);
-        const int time_px = -MulDiv(cfg_.time_size, dpi, 72);
-        const wchar_t* date_font_name = cfg_.date_font.empty() ? cfg_.font.c_str() : cfg_.date_font.c_str();
-        const wchar_t* time_font_name = cfg_.time_font.empty() ? cfg_.font.c_str() : cfg_.time_font.c_str();
-
-        if (!date_font_.as<HFONT>() || cached_date_px_ != date_px ||
-            cached_date_bold_ != cfg_.date_bold || cached_date_font_name_ != date_font_name) {
-            UniqueGdiObj next(CreateFontW(
-                date_px, 0, 0, 0, cfg_.date_bold ? FW_SEMIBOLD : FW_NORMAL,
-                FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
-                CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-                date_font_name));
-            if (!next.as<HFONT>()) return;
-            date_font_ = std::move(next);
-            cached_date_px_ = date_px;
-            cached_date_bold_ = cfg_.date_bold;
-            cached_date_font_name_ = date_font_name;
-        }
-        if (!time_font_.as<HFONT>() || cached_time_px_ != time_px ||
-            cached_time_bold_ != cfg_.time_bold || cached_time_font_name_ != time_font_name) {
-            UniqueGdiObj next(CreateFontW(
-                time_px, 0, 0, 0, cfg_.time_bold ? FW_SEMIBOLD : FW_NORMAL,
-                FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
-                CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-                time_font_name));
-            if (!next.as<HFONT>()) return;
-            time_font_ = std::move(next);
-            cached_time_px_ = time_px;
-            cached_time_bold_ = cfg_.time_bold;
-            cached_time_font_name_ = time_font_name;
-        }
-
-        if (!measure_dc_.get()) measure_dc_ = UniqueDC(CreateCompatibleDC(nullptr));
-        if (!mask_dc_.get()) mask_dc_ = UniqueDC(CreateCompatibleDC(nullptr));
-        if (!dst_dc_.get()) dst_dc_ = UniqueDC(CreateCompatibleDC(nullptr));
-        if (!measure_dc_.get() || !mask_dc_.get() || !dst_dc_.get()) return;
-
-        SIZE date_sz{};
-        {
-            SelectGuard g(measure_dc_.get(), date_font_.as<HFONT>());
-            GetTextExtentPoint32W(measure_dc_.get(), date_buf, static_cast<int>(wcslen(date_buf)), &date_sz);
-        }
-
-        int time_w = 0;
-        int time_h = 0;
-        {
-            SelectGuard g(measure_dc_.get(), time_font_.as<HFONT>());
-            TEXTMETRICW tm{};
-            GetTextMetricsW(measure_dc_.get(), &tm);
-            time_w = measure_time_width(measure_dc_.get(), time_buf, cfg_.tabular_digits);
-            time_h = tm.tmHeight;
-        }
-
-        const int pad_x = std::max(4, MulDiv(10, dpi, 96));
-        const int pad_y = std::max(4, MulDiv(6, dpi, 96));
-        const int gap_px = MulDiv(cfg_.line_gap, dpi, 96);
-        const int date_dx = MulDiv(cfg_.date_offset_x, dpi, 96);
-
-        const uint8_t cr = static_cast<uint8_t>((cfg_.color_rgb >> 16) & 0xFF);
-        const uint8_t cg = static_cast<uint8_t>((cfg_.color_rgb >> 8) & 0xFF);
-        const uint8_t cb = static_cast<uint8_t>(cfg_.color_rgb & 0xFF);
-        const double luma = 0.299 * cr + 0.587 * cg + 0.114 * cb;
-        const bool draw_shadow = cfg_.shadow && luma >= 128.0;
-        const int shadow_off = draw_shadow ? std::max(1, MulDiv(2, dpi, 96)) : 0;
-        const int shadow_pad = draw_shadow ? (shadow_off + 2) : 0;
-
-        constexpr int kMaxCanvasW = 2560;
-        constexpr int kMaxCanvasH = 1024;
-        const int min_x = std::min(-time_w, date_dx - static_cast<int>(date_sz.cx));
-        const int max_x = std::max(0, date_dx);
-        const int width = std::clamp((max_x - min_x) + pad_x * 2 + shadow_pad, 16, kMaxCanvasW);
-        const int origin_x = pad_x - min_x;
-        const int date_x = origin_x + date_dx - static_cast<int>(date_sz.cx);
-        const int time_x = origin_x - time_w;
-
-        const int raw_time_y = pad_y + static_cast<int>(date_sz.cy) + gap_px;
-        const int top_shift = (raw_time_y < pad_y) ? (pad_y - raw_time_y) : 0;
-        const int date_y = pad_y + top_shift;
-        const int time_y = raw_time_y + top_shift;
-        const int height = std::clamp(
-            std::max(date_y + static_cast<int>(date_sz.cy), time_y + time_h) + pad_y + shadow_pad,
-            16, kMaxCanvasH);
-
-        const bool need_alloc =
-            !mask_bmp_.as<HBITMAP>() || !dst_bmp_.as<HBITMAP>() || !mask_bits_ || !dst_bits_ ||
-            width > cached_w_ || height > cached_h_ ||
-            static_cast<size_t>(cached_w_) * static_cast<size_t>(cached_h_) >
-                static_cast<size_t>(width) * static_cast<size_t>(height) * 2u;
-        if (need_alloc) {
-            BITMAPINFO bmi{};
-            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth = width;
-            bmi.bmiHeader.biHeight = -height;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-
-            void* m_raw = nullptr;
-            void* d_raw = nullptr;
-            UniqueGdiObj m_bmp(CreateDIBSection(mask_dc_.get(), &bmi, DIB_RGB_COLORS, &m_raw, nullptr, 0));
-            UniqueGdiObj d_bmp(CreateDIBSection(dst_dc_.get(), &bmi, DIB_RGB_COLORS, &d_raw, nullptr, 0));
-            if (!m_bmp.as<HBITMAP>() || !d_bmp.as<HBITMAP>() || !m_raw || !d_raw) return;
-
-            mask_bmp_ = std::move(m_bmp);
-            dst_bmp_ = std::move(d_bmp);
-            mask_bits_ = static_cast<uint8_t*>(m_raw);
-            dst_bits_ = static_cast<uint8_t*>(d_raw);
-            cached_w_ = width;
-            cached_h_ = height;
-        }
-
-        SelectGuard gm(mask_dc_.get(), mask_bmp_.as<HBITMAP>());
-        SelectGuard gd(dst_dc_.get(), dst_bmp_.as<HBITMAP>());
-
-        const size_t stride = static_cast<size_t>(cached_w_);
-        const size_t active_bytes = stride * static_cast<size_t>(height) * 4u;
-        std::memset(mask_bits_, 0, active_bytes);
-        std::memset(dst_bits_, 0, active_bytes);
-
-        SetBkMode(mask_dc_.get(), TRANSPARENT);
-        SetTextColor(mask_dc_.get(), RGB(255, 255, 255));
-        {
-            SelectGuard gf(mask_dc_.get(), date_font_.as<HFONT>());
-            TextOutW(mask_dc_.get(), date_x, date_y, date_buf, static_cast<int>(wcslen(date_buf)));
-        }
-        {
-            SelectGuard gf(mask_dc_.get(), time_font_.as<HFONT>());
-            draw_time_text(mask_dc_.get(), time_x, time_y, time_buf, cfg_.tabular_digits);
-        }
-        GdiFlush();
-
-        const uint32_t opacity = static_cast<uint32_t>(std::clamp(cfg_.opacity, 16, 255));
-
-        auto sample_mask = [&](int x, int y) -> uint32_t {
-            if (x < 0 || y < 0 || x >= width || y >= height) return 0;
-            return mask_bits_[(static_cast<size_t>(y) * stride + static_cast<size_t>(x)) * 4u + 1u];
-        };
-
-        for (int y = 0; y < height; ++y) {
-            const size_t row = static_cast<size_t>(y) * stride;
-            for (int x = 0; x < width; ++x) {
-                const size_t off = (row + static_cast<size_t>(x)) * 4u;
-                uint8_t* out_px = dst_bits_ + off;
-                if (!cfg_.locked) {
-                    out_px[3] = 1;
-                }
-                if (draw_shadow) {
-                    const int sx = x - shadow_off;
-                    const int sy = y - shadow_off;
-                    const uint32_t blurred = (sample_mask(sx, sy) * 4u +
-                                              sample_mask(sx - 1, sy) + sample_mask(sx + 1, sy) +
-                                              sample_mask(sx, sy - 1) + sample_mask(sx, sy + 1)) / 8u;
-                    if (blurred > 0) {
-                        const uint8_t sa = static_cast<uint8_t>((blurred * 95u * opacity) / (255u * 255u));
-                        blend_over(out_px, 0, 0, 0, sa);
-                    }
-                }
-                const uint32_t cov = mask_bits_[off + 1u];
-                if (cov > 0) {
-                    const uint8_t fa = static_cast<uint8_t>((cov * opacity + 127u) / 255u);
-                    blend_over(out_px, cr, cg, cb, fa);
-                }
-                if (!cfg_.locked && (x == 0 || x == width - 1 || y == 0 || y == height - 1)) {
-                    if (((x + y) / 5) % 2 == 0) {
-                        blend_over(out_px, 255, 255, 255, 115);
-                    }
-                }
-            }
-        }
+    void present_clock_window(HDC dst_dc, int width, int height) {
+        if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) return;
 
         POINT dst_pt{ cfg_.anchor_x - width, cfg_.anchor_y };
         if (clock_is_child_ && desktop_owner_ && IsWindow(desktop_owner_)) {
@@ -1371,8 +1398,9 @@ private:
 
         HDC screen_dc = GetDC(nullptr);
         const BOOL ok = UpdateLayeredWindow(clock_hwnd_, screen_dc, &dst_pt, &wnd_sz,
-                                            dst_dc_.get(), &src_pt, 0, &blend, ULW_ALPHA);
-        ReleaseDC(nullptr, screen_dc);
+                                            dst_dc, &src_pt, 0, &blend, ULW_ALPHA);
+        if (screen_dc) ReleaseDC(nullptr, screen_dc);
+
         if (!ok && clock_is_child_) {
             child_mode_failed_ = true;
             apply_window_mode();
@@ -1380,10 +1408,32 @@ private:
                 POINT pop_pt{ cfg_.anchor_x - width, cfg_.anchor_y };
                 HDC sdc = GetDC(nullptr);
                 UpdateLayeredWindow(clock_hwnd_, sdc, &pop_pt, &wnd_sz,
-                                    dst_dc_.get(), &src_pt, 0, &blend, ULW_ALPHA);
-                ReleaseDC(nullptr, sdc);
+                                    dst_dc, &src_pt, 0, &blend, ULW_ALPHA);
+                if (sdc) ReleaseDC(nullptr, sdc);
             }
         }
+    }
+
+    void render_clock() {
+        if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) {
+            apply_window_mode();
+            if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) return;
+        } else if (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto &&
+                   clock_is_child_ && (!desktop_owner_ || !IsWindow(desktop_owner_))) {
+            apply_window_mode();
+        }
+
+        SYSTEMTIME st{};
+        std::array<wchar_t, 128> date_buf{};
+        std::array<wchar_t, 32> time_buf{};
+        format_clock_text(cfg_, st, date_buf, time_buf);
+        last_second_ = st.wSecond;
+
+        renderer_.render_and_present(
+            cfg_, dpi_, date_buf.data(), time_buf.data(),
+            [this](HDC dst_dc, int width, int height) {
+                present_clock_window(dst_dc, width, height);
+            });
     }
 
     void schedule_next_tick(UINT override_ms = 0) {
@@ -1398,10 +1448,47 @@ private:
         SetTimer(ctrl_hwnd_, kTimerTick, delay, nullptr);
     }
 
-    void show_tray_menu() {
+    // --- 托盘图标与菜单 ---
+
+    void sync_tray_icon() {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = ctrl_hwnd_;
+        nid.uID = kTrayIconId;
+        if (cfg_.show_tray) {
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_APP_TRAY;
+            nid.hIcon = tray_icon_.get();
+            wcscpy_s(nid.szTip, L"DeskClock");
+            if (tray_added_) {
+                Shell_NotifyIconW(NIM_MODIFY, &nid);
+            } else {
+                tray_added_ = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+            }
+        } else if (tray_added_) {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            tray_added_ = false;
+        }
+    }
+
+    void set_tray_visibility(bool visible) {
+        cfg_.show_tray = visible;
+        if (!cfg_.show_tray) cfg_.locked = true;
+        const std::array<std::pair<std::string_view, std::string>, 2> kv = {{
+            { "show_tray", cfg_.show_tray ? "1" : "0" },
+            { "locked", cfg_.locked ? "1" : "0" },
+        }};
+        persist_keys(kv);
+        sync_tray_icon();
+        apply_window_mode();
+        render_clock();
+    }
+
+    UniqueMenu build_tray_menu() const {
         UniqueMenu menu(CreatePopupMenu());
         UniqueMenu color_menu(CreatePopupMenu());
-        if (!menu.get() || !color_menu.get()) return;
+        UniqueMenu more_menu(CreatePopupMenu());
+        if (!menu.get() || !color_menu.get() || !more_menu.get()) return {};
 
         for (size_t i = 0; i < cfg_.colors.size() && i < kMaxColors; ++i) {
             const auto& c = cfg_.colors[i];
@@ -1412,29 +1499,28 @@ private:
             AppendMenuW(color_menu.get(), flags, IDM_COLOR_BASE + static_cast<UINT>(i), c.wide_name.c_str());
         }
 
+        AppendMenuW(more_menu.get(), MF_STRING | (cfg_.autostart ? MF_CHECKED : 0), IDM_AUTOSTART, L"开机启动");
+        AppendMenuW(more_menu.get(), MF_STRING, IDM_RESET_POS, L"重置位置");
+        AppendMenuW(more_menu.get(), MF_STRING, IDM_HIDE_TRAY, L"隐藏托盘");
+
         AppendMenuW(menu.get(), MF_STRING | (cfg_.locked ? MF_CHECKED : 0), IDM_LOCK, L"锁定位置");
         if (AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(color_menu.get()), L"字体颜色")) {
             color_menu.release();  // 所有权已交给父菜单
         } else {
-            return;
+            return {};
         }
-        AppendMenuW(menu.get(), MF_STRING | (cfg_.autostart ? MF_CHECKED : 0), IDM_AUTOSTART, L"开机启动");
         AppendMenuW(menu.get(), MF_STRING, IDM_OPEN_INI, L"打开配置");
-        AppendMenuW(menu.get(), MF_STRING, IDM_RESET_POS, L"重置位置");
-        AppendMenuW(menu.get(), MF_STRING, IDM_HIDE_TRAY, L"隐藏托盘");
+        if (AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(more_menu.get()), L"更多设置")) {
+            more_menu.release();   // 所有权已交给父菜单
+        } else {
+            return {};
+        }
         AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu.get(), MF_STRING, IDM_EXIT, L"退出");
+        return menu;
+    }
 
-        POINT pt{};
-        GetCursorPos(&pt);
-        SetForegroundWindow(ctrl_hwnd_);
-        in_modal_ = true;
-        const UINT cmd = static_cast<UINT>(TrackPopupMenu(
-            menu.get(), TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
-            pt.x, pt.y, 0, ctrl_hwnd_, nullptr));
-        in_modal_ = false;
-        PostMessageW(ctrl_hwnd_, WM_NULL, 0, 0);
-
+    void execute_tray_command(UINT cmd) {
         if (cmd >= IDM_COLOR_BASE && cmd < IDM_COLOR_BASE + cfg_.colors.size()) {
             const auto& picked = cfg_.colors[cmd - IDM_COLOR_BASE];
             cfg_.color_value = picked.name;
@@ -1472,30 +1558,14 @@ private:
             ensure_ini_exists();
             ShellExecuteW(nullptr, L"open", ini_path_.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
-        case IDM_RESET_POS: {
+        case IDM_RESET_POS:
             compute_default_anchor(dpi_, cfg_.anchor_x, cfg_.anchor_y);
             cfg_.has_anchor = true;
-            const std::array<std::pair<std::string_view, std::string>, 2> kv = {{
-                { "anchor_x", std::to_string(cfg_.anchor_x) },
-                { "anchor_y", std::to_string(cfg_.anchor_y) },
-            }};
-            persist_keys(kv);
+            persist_anchor();
             render_clock();
             break;
-        }
         case IDM_HIDE_TRAY:
-            cfg_.show_tray = false;
-            cfg_.locked = true;
-            {
-                const std::array<std::pair<std::string_view, std::string>, 2> kv = {{
-                    { "show_tray", "0" },
-                    { "locked", "1" },
-                }};
-                persist_keys(kv);
-            }
-            sync_tray_icon();
-            apply_window_mode();
-            render_clock();
+            set_tray_visibility(false);
             break;
         case IDM_EXIT:
             DestroyWindow(ctrl_hwnd_);
@@ -1503,6 +1573,57 @@ private:
         default:
             break;
         }
+    }
+
+    void show_tray_menu() {
+        UniqueMenu menu = build_tray_menu();
+        if (!menu.get()) return;
+
+        POINT pt{};
+        GetCursorPos(&pt);
+        SetForegroundWindow(ctrl_hwnd_);
+        in_modal_ = true;
+        const UINT cmd = static_cast<UINT>(TrackPopupMenu(
+            menu.get(), TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+            pt.x, pt.y, 0, ctrl_hwnd_, nullptr));
+        in_modal_ = false;
+        PostMessageW(ctrl_hwnd_, WM_NULL, 0, 0);
+
+        execute_tray_command(cmd);
+    }
+
+    // --- 消息分发 ---
+
+    void handle_tick_timer() {
+        if (!in_modal_) check_ini_hot_reload();
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        if (st.wSecond == last_second_ && st.wMilliseconds >= 940) {
+            schedule_next_tick(20);
+            return;
+        }
+        render_clock();
+        if (win_event_hook_) sync_popup_zorder(false);
+        schedule_next_tick();
+    }
+
+    void handle_display_change(HWND ctrl_hwnd) {
+        child_mode_failed_ = false;
+        ensure_anchor_valid();
+        if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) apply_window_mode();
+        if (clock_hwnd_ && IsWindow(clock_hwnd_)) dpi_ = get_window_dpi(clock_hwnd_);
+        if (cfg_.locked) apply_window_mode();
+        render_clock();
+
+        const UINT settled_dpi = (clock_hwnd_ && IsWindow(clock_hwnd_))
+            ? get_window_dpi(clock_hwnd_) : dpi_;
+        if (settled_dpi != dpi_) {
+            dpi_ = settled_dpi;
+            render_clock();
+        }
+
+        tray_icon_ = UniqueIcon(load_tray_icon(inst_, get_window_dpi(ctrl_hwnd)));
+        if (tray_added_) sync_tray_icon();
     }
 
     LRESULT handle_ctrl_msg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1518,16 +1639,7 @@ private:
         switch (msg) {
         case WM_TIMER:
             if (wp == kTimerTick) {
-                if (!in_modal_) check_ini_hot_reload();
-                SYSTEMTIME st{};
-                GetLocalTime(&st);
-                if (st.wSecond == last_second_ && st.wMilliseconds >= 940) {
-                    schedule_next_tick(20);
-                    return 0;
-                }
-                render_clock();
-                if (win_event_hook_) sync_popup_zorder(false);
-                schedule_next_tick();
+                handle_tick_timer();
                 return 0;
             }
             if (wp == kTimerReattach) {
@@ -1539,14 +1651,12 @@ private:
             break;
 
         case WM_APP_TRAY:
-            // 左键单击、双击刻意留空不响应，仅右键弹精简菜单
-            if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
-                show_tray_menu();
-            }
+            // 左键单击、双击刻意留空不响应，仅右键弹菜单
+            if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) show_tray_menu();
             return 0;
 
         case WM_APP_TOGGLE_TRAY:
-            toggle_tray_visibility();
+            set_tray_visibility(!cfg_.show_tray);
             return 0;
 
         case WM_TIMECHANGE:
@@ -1567,29 +1677,9 @@ private:
             }
             return 0;
 
-        case WM_DISPLAYCHANGE: {
-            child_mode_failed_ = false;
-            ensure_anchor_valid();
-            if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) {
-                apply_window_mode();
-            }
-            if (clock_hwnd_ && IsWindow(clock_hwnd_)) {
-                dpi_ = get_window_dpi(clock_hwnd_);
-            }
-            if (cfg_.locked) apply_window_mode();
-            render_clock();
-
-            const UINT settled_dpi = (clock_hwnd_ && IsWindow(clock_hwnd_))
-                ? get_window_dpi(clock_hwnd_) : dpi_;
-            if (settled_dpi != dpi_) {
-                dpi_ = settled_dpi;
-                render_clock();
-            }
-
-            tray_icon_ = UniqueIcon(load_tray_icon(inst_, get_window_dpi(hwnd)));
-            if (tray_added_) sync_tray_icon();
+        case WM_DISPLAYCHANGE:
+            handle_display_change(hwnd);
             return 0;
-        }
 
         case WM_DESTROY:
             update_win_event_hook(false);
@@ -1625,14 +1715,10 @@ private:
                 in_modal_ = false;
                 RECT rc{};
                 if (IsWindow(hwnd) && !cfg_.locked && GetWindowRect(hwnd, &rc)) {
-                    cfg_.anchor_x = std::clamp(static_cast<int>(rc.right), -32768, 32767);
-                    cfg_.anchor_y = std::clamp(static_cast<int>(rc.top), -32768, 32767);
+                    cfg_.anchor_x = std::clamp(static_cast<int>(rc.right), kMinAnchor, kMaxAnchor);
+                    cfg_.anchor_y = std::clamp(static_cast<int>(rc.top), kMinAnchor, kMaxAnchor);
                     cfg_.has_anchor = true;
-                    const std::array<std::pair<std::string_view, std::string>, 2> kv = {{
-                        { "anchor_x", std::to_string(cfg_.anchor_x) },
-                        { "anchor_y", std::to_string(cfg_.anchor_y) },
-                    }};
-                    persist_keys(kv);
+                    persist_anchor();
                 }
             }
             return 0;
@@ -1675,6 +1761,8 @@ private:
 };
 
 } // namespace
+
+// ==================== 9. 程序入口 ====================
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
