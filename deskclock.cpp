@@ -20,7 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
-#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -53,6 +53,7 @@ constexpr UINT WM_APP_TOGGLE_TRAY = WM_APP + 2;
 constexpr UINT_PTR kTimerTick     = 1;
 constexpr UINT_PTR kTimerReattach = 2;
 
+constexpr UINT kAppIconId     = 1;
 constexpr UINT kTrayIconId    = 1;
 constexpr UINT kMaxColors     = 64;
 constexpr UINT IDM_LOCK       = 1001;
@@ -182,6 +183,8 @@ enum class DesktopMode { Auto, Bottom };
 
 struct Config {
     std::wstring font = L"Segoe UI";
+    std::wstring date_font;   // 留空时回退到 font
+    std::wstring time_font;   // 留空时回退到 font
     std::string color_value = "柔白";
     std::string active_color_name = "柔白";
     uint32_t color_rgb = 0xF5F7FA;
@@ -192,11 +195,11 @@ struct Config {
     bool date_bold = false;
     std::wstring date_format = L"MM/dd dddd";
     std::wstring date_locale = L"zh-CN";
-    int date_offset_x = 0;
+    int date_offset_x = -8;
 
     int time_size = 58;
     bool time_bold = false;
-    int line_gap = 0;
+    int line_gap = -10;
     bool tabular_digits = true;
 
     DesktopMode desktop_mode = DesktopMode::Auto;
@@ -412,6 +415,9 @@ std::string build_default_ini(const Config& cfg) {
     out += "; 当前配色（填 [colors] 中的名称，或直接填 #RRGGBB）\r\n";
     out += "color=" + cfg.color_value + "\r\n";
     out += "font=" + wide_to_utf8(cfg.font) + "\r\n";
+    out += "; 可选：留空时跟随 font，填写后可单独覆盖日期/时间字体\r\n";
+    out += "date_font=" + wide_to_utf8(cfg.date_font) + "\r\n";
+    out += "time_font=" + wide_to_utf8(cfg.time_font) + "\r\n";
     out += "opacity=" + std::to_string(cfg.opacity) + "\r\n";
     out += "shadow=" + std::string(cfg.shadow ? "1" : "0") + "\r\n";
     out += "date_size=" + std::to_string(cfg.date_size) + "\r\n";
@@ -539,6 +545,8 @@ Config parse_ini_content(std::string_view raw) {
         if (!ascii_iequals(current_section, "clock")) continue;
 
         if (ascii_iequals(key, "font") && !val.empty()) cfg.font = utf8_to_wide(val);
+        else if (ascii_iequals(key, "date_font")) cfg.date_font = utf8_to_wide(val);
+        else if (ascii_iequals(key, "time_font")) cfg.time_font = utf8_to_wide(val);
         else if (ascii_iequals(key, "color") && !val.empty()) cfg.color_value = std::string(val);
         else if (ascii_iequals(key, "opacity")) {
             if (auto v = parse_int(val)) cfg.opacity = std::clamp(*v, 16, 255);
@@ -581,7 +589,7 @@ Config parse_ini_content(std::string_view raw) {
     return cfg;
 }
 
-// -------------------- 系统辅助（DPI、屏幕、自启、桌面宿主） --------------------
+// -------------------- 系统辅助（DPI、屏幕、自启、桌面宿主、图标） --------------------
 
 UINT get_window_dpi(HWND hwnd) {
     using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
@@ -598,6 +606,24 @@ UINT get_window_dpi(HWND hwnd) {
         ReleaseDC(hwnd, dc);
     }
     return dpi > 0 ? dpi : 96;
+}
+
+HICON load_tray_icon(HINSTANCE inst, UINT dpi) {
+    using GetSystemMetricsForDpiFn = int(WINAPI*)(int, UINT);
+    static const auto fn = reinterpret_cast<GetSystemMetricsForDpiFn>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetSystemMetricsForDpi"));
+
+    int size = fn ? fn(SM_CXSMICON, dpi) : 0;
+    if (size <= 0) {
+        size = MulDiv(16, static_cast<int>(dpi), 96);
+    }
+    size = std::max(16, size);
+
+    if (HICON h = static_cast<HICON>(LoadImageW(
+            inst, MAKEINTRESOURCEW(kAppIconId), IMAGE_ICON, size, size, LR_DEFAULTCOLOR))) {
+        return h;
+    }
+    return static_cast<HICON>(CopyIcon(LoadIconW(nullptr, IDI_APPLICATION)));
 }
 
 void compute_default_anchor(UINT dpi, int& out_x, int& out_y) {
@@ -662,66 +688,6 @@ HWND find_desktop_owner() {
     EnumWindows(find_shell_view_host_cb, reinterpret_cast<LPARAM>(&host));
     if (host) return host;
     return FindWindowW(L"Progman", nullptr);
-}
-
-HICON create_tray_icon(int size) {
-    size = std::clamp(size, 16, 64);
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = size;
-    bmi.bmiHeader.biHeight = -size;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* bits = nullptr;
-    UniqueDC dc(CreateCompatibleDC(nullptr));
-    if (!dc.get()) return nullptr;
-    UniqueGdiObj color_bmp(CreateDIBSection(dc.get(), &bmi, DIB_RGB_COLORS, &bits, nullptr, 0));
-    if (!color_bmp.as<HBITMAP>() || !bits) return nullptr;
-
-    auto* px = static_cast<uint8_t*>(bits);
-    const float c = (size - 1) * 0.5f;
-    const float radius = size * 0.42f;
-    const float stroke = std::max(1.2f, size * 0.09f);
-
-    auto dist_seg = [](float px_, float py_, float x1, float y1, float x2, float y2) {
-        const float dx = x2 - x1;
-        const float dy = y2 - y1;
-        const float len2 = dx * dx + dy * dy;
-        float t = len2 > 0.0f ? ((px_ - x1) * dx + (py_ - y1) * dy) / len2 : 0.0f;
-        t = std::clamp(t, 0.0f, 1.0f);
-        return std::hypot(px_ - (x1 + t * dx), py_ - (y1 + t * dy));
-    };
-
-    for (int y = 0; y < size; ++y) {
-        for (int x = 0; x < size; ++x) {
-            const float fx = static_cast<float>(x);
-            const float fy = static_cast<float>(y);
-            const float dr = std::abs(std::hypot(fx - c, fy - c) - radius);
-            const float d1 = dist_seg(fx, fy, c, c, c, c - radius * 0.56f);
-            const float d2 = dist_seg(fx, fy, c, c, c + radius * 0.44f, c + radius * 0.14f);
-            const float d = std::min({ dr, d1, d2 });
-            const float cov = std::clamp(1.0f - (d - stroke * 0.45f), 0.0f, 1.0f);
-            const uint8_t a = static_cast<uint8_t>(cov * 255.0f + 0.5f);
-            uint8_t* p = px + (y * size + x) * 4;
-            p[0] = static_cast<uint8_t>((255u * a + 127u) / 255u);
-            p[1] = static_cast<uint8_t>((156u * a + 127u) / 255u);
-            p[2] = static_cast<uint8_t>((74u  * a + 127u) / 255u);
-            p[3] = a;
-        }
-    }
-
-    const int stride = ((size + 15) / 16) * 2;
-    std::vector<uint8_t> mask_bits(static_cast<size_t>(stride * size), 0);
-    UniqueGdiObj mask_bmp(CreateBitmap(size, size, 1, 1, mask_bits.data()));
-    if (!mask_bmp.as<HBITMAP>()) return nullptr;
-
-    ICONINFO ii{};
-    ii.fIcon = TRUE;
-    ii.hbmMask = mask_bmp.as<HBITMAP>();
-    ii.hbmColor = color_bmp.as<HBITMAP>();
-    return CreateIconIndirect(&ii);
 }
 
 inline void blend_over(uint8_t* dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
@@ -793,11 +759,6 @@ public:
         load_initial_config(shift_held);
         if (!register_classes()) return 1;
 
-        tray_icon_ = UniqueIcon(create_tray_icon(GetSystemMetrics(SM_CXICON)));
-        if (!tray_icon_.get()) {
-            tray_icon_ = UniqueIcon(LoadIconW(nullptr, IDI_APPLICATION));
-        }
-
         ctrl_hwnd_ = CreateWindowExW(
             WS_EX_TOOLWINDOW, kCtrlClassName, L"DeskClockCtrl", WS_POPUP,
             0, 0, 0, 0, nullptr, nullptr, inst_, this);
@@ -806,6 +767,7 @@ public:
         if (!create_clock_window()) return 1;
 
         dpi_ = get_window_dpi(clock_hwnd_);
+        tray_icon_ = UniqueIcon(load_tray_icon(inst_, get_window_dpi(ctrl_hwnd_)));
         ensure_anchor_valid();
         apply_window_mode();
         sync_tray_icon();
@@ -1032,17 +994,19 @@ private:
         const int dpi = static_cast<int>(dpi_);
         const int date_px = -MulDiv(cfg_.date_size, dpi, 72);
         const int time_px = -MulDiv(cfg_.time_size, dpi, 72);
+        const wchar_t* date_font_name = cfg_.date_font.empty() ? cfg_.font.c_str() : cfg_.date_font.c_str();
+        const wchar_t* time_font_name = cfg_.time_font.empty() ? cfg_.font.c_str() : cfg_.time_font.c_str();
 
         UniqueGdiObj date_font(CreateFontW(
             date_px, 0, 0, 0, cfg_.date_bold ? FW_SEMIBOLD : FW_NORMAL,
             FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-            cfg_.font.c_str()));
+            date_font_name));
         UniqueGdiObj time_font(CreateFontW(
             time_px, 0, 0, 0, cfg_.time_bold ? FW_SEMIBOLD : FW_NORMAL,
             FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-            cfg_.font.c_str()));
+            time_font_name));
         if (!date_font.as<HFONT>() || !time_font.as<HFONT>()) return;
 
         UniqueDC measure_dc(CreateCompatibleDC(nullptr));
@@ -1296,6 +1260,7 @@ private:
     LRESULT handle_ctrl_msg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wm_taskbar_created_ != 0 && msg == wm_taskbar_created_) {
             tray_added_ = false;
+            tray_icon_ = UniqueIcon(load_tray_icon(inst_, get_window_dpi(hwnd)));
             sync_tray_icon();
             SetTimer(hwnd, kTimerReattach, 250, nullptr);
             return 0;
@@ -1356,12 +1321,25 @@ private:
             }
             return 0;
 
-        case WM_DISPLAYCHANGE:
-            dpi_ = get_window_dpi(clock_hwnd_);
+        case WM_DISPLAYCHANGE: {
             ensure_anchor_valid();
+            if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) {
+                create_clock_window();
+            }
+            dpi_ = get_window_dpi(clock_hwnd_);
             if (cfg_.locked) apply_window_mode();
             render_clock();
+
+            const UINT settled_dpi = get_window_dpi(clock_hwnd_);
+            if (settled_dpi != dpi_) {
+                dpi_ = settled_dpi;
+                render_clock();
+            }
+
+            tray_icon_ = UniqueIcon(load_tray_icon(inst_, get_window_dpi(hwnd)));
+            if (tray_added_) sync_tray_icon();
             return 0;
+        }
 
         case WM_DESTROY:
             KillTimer(hwnd, kTimerTick);
