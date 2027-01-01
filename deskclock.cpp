@@ -96,6 +96,14 @@ struct UniqueIcon {
     ~UniqueIcon() { if (h) DestroyIcon(h); }
     UniqueIcon(const UniqueIcon&) = delete;
     UniqueIcon& operator=(const UniqueIcon&) = delete;
+    UniqueIcon(UniqueIcon&& other) noexcept : h(std::exchange(other.h, nullptr)) {}
+    UniqueIcon& operator=(UniqueIcon&& other) noexcept {
+        if (this != &other) {
+            if (h) DestroyIcon(h);
+            h = std::exchange(other.h, nullptr);
+        }
+        return *this;
+    }
     HICON get() const { return h; }
 };
 
