@@ -712,6 +712,11 @@ BOOL CALLBACK find_shell_view_host_cb(HWND hwnd, LPARAM lparam) {
 }
 
 HWND find_desktop_owner() {
+    if (HWND shell = GetShellWindow()) {
+        if (FindWindowExW(shell, nullptr, L"SHELLDLL_DefView", nullptr)) {
+            return shell;
+        }
+    }
     if (HWND progman = FindWindowW(L"Progman", nullptr)) {
         if (FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) {
             return progman;
@@ -720,6 +725,7 @@ HWND find_desktop_owner() {
     HWND host = nullptr;
     EnumWindows(find_shell_view_host_cb, reinterpret_cast<LPARAM>(&host));
     if (host) return host;
+    if (HWND shell = GetShellWindow()) return shell;
     return FindWindowW(L"Progman", nullptr);
 }
 
@@ -797,8 +803,11 @@ public:
             0, 0, 0, 0, nullptr, nullptr, inst_, this);
         if (!ctrl_hwnd_) return 1;
 
-        if (!create_clock_window()) return 1;
-
+        const HWND init_owner = (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto)
+            ? find_desktop_owner()
+            : nullptr;
+        if (!create_clock_window(init_owner) && (!init_owner || !create_clock_window(nullptr))) return 1;
+        
         dpi_ = get_window_dpi(clock_hwnd_);
         tray_icon_ = UniqueIcon(load_tray_icon(inst_, get_window_dpi(ctrl_hwnd_)));
         ensure_anchor_valid();
@@ -853,9 +862,11 @@ private:
     bool cached_time_bold_ = false;
 
     bool create_clock_window() {
+        const DWORD ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+                               (cfg_.locked ? WS_EX_TRANSPARENT : 0);
         clock_hwnd_ = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kClockClassName, L"DeskClock", WS_POPUP,
-            0, 0, 100, 50, nullptr, nullptr, inst_, this);
+            ex_style, kClockClassName, L"DeskClock", WS_POPUP,
+            0, 0, 100, 50, owner, nullptr, inst_, this);
         return clock_hwnd_ != nullptr;
     }
 
@@ -994,21 +1005,37 @@ private:
     void apply_window_mode() {
         if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) return;
 
-        LONG_PTR ex_style = GetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE);
-        ex_style |= (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
-
         if (cfg_.locked) {
-            ex_style |= WS_EX_TRANSPARENT;
-            desktop_owner_ = (cfg_.desktop_mode == DesktopMode::Auto) ? find_desktop_owner() : nullptr;
+            HWND target_owner = (cfg_.desktop_mode == DesktopMode::Auto) ? find_desktop_owner() : nullptr;
+            if (GetWindow(clock_hwnd_, GW_OWNER) != target_owner) {
+                DestroyWindow(clock_hwnd_);
+                clock_hwnd_ = nullptr;
+                if (!create_clock_window(target_owner)) {
+                    target_owner = nullptr;
+                    if (!create_clock_window(nullptr)) return;
+                }
+                dpi_ = get_window_dpi(clock_hwnd_);
+            }
+            desktop_owner_ = target_owner;
+
+            LONG_PTR ex_style = GetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE);
+            ex_style |= (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
             SetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE, ex_style);
-            SetWindowLongPtrW(clock_hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(desktop_owner_));
             SetWindowPos(clock_hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         } else {
-            ex_style &= ~WS_EX_TRANSPARENT;
+            if (GetWindow(clock_hwnd_, GW_OWNER) != nullptr) {
+                DestroyWindow(clock_hwnd_);
+                clock_hwnd_ = nullptr;
+                if (!create_clock_window(nullptr)) return;
+                dpi_ = get_window_dpi(clock_hwnd_);
+            }
             desktop_owner_ = nullptr;
+
+            LONG_PTR ex_style = GetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE);
+            ex_style |= (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+            ex_style &= ~WS_EX_TRANSPARENT;
             SetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE, ex_style);
-            SetWindowLongPtrW(clock_hwnd_, GWLP_HWNDPARENT, 0);
             SetWindowPos(clock_hwnd_, HWND_TOP, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         }
