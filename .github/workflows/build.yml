@@ -1,11 +1,11 @@
 name: Build DeskClock
 
-# on:
-#   push:
-#     branches: [main]
-#   pull_request:
-#     branches: [main]
-#   workflow_dispatch:
+on:
+  # push:
+  #   branches: [main]
+  # pull_request:
+  #   branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,10 +30,13 @@ jobs:
         run: |
           call "%VS_DIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           call build.bat || exit /b 1
+          if exist dist rmdir /s /q dist
+          mkdir dist\deskclock || exit /b 1
+          copy /y deskclock.exe dist\deskclock\deskclock.exe >nul || exit /b 1
 
       - uses: actions/upload-artifact@v4
         with:
           name: deskclock-win-x64
-          path: deskclock.exe
+          path: dist
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
