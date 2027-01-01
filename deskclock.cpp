@@ -69,6 +69,11 @@ struct UniqueDC {
     ~UniqueDC() { if (h) DeleteDC(h); }
     UniqueDC(const UniqueDC&) = delete;
     UniqueDC& operator=(const UniqueDC&) = delete;
+    UniqueDC(UniqueDC&& o) noexcept : h(std::exchange(o.h, nullptr)) {}
+    UniqueDC& operator=(UniqueDC&& o) noexcept {
+        if (this != &o) { if (h) DeleteDC(h); h = std::exchange(o.h, nullptr); }
+        return *this;
+    }
     HDC get() const { return h; }
 };
 
@@ -78,6 +83,11 @@ struct UniqueGdiObj {
     ~UniqueGdiObj() { if (h) DeleteObject(h); }
     UniqueGdiObj(const UniqueGdiObj&) = delete;
     UniqueGdiObj& operator=(const UniqueGdiObj&) = delete;
+    UniqueGdiObj(UniqueGdiObj&& o) noexcept : h(std::exchange(o.h, nullptr)) {}
+    UniqueGdiObj& operator=(UniqueGdiObj&& o) noexcept {
+        if (this != &o) { if (h) DeleteObject(h); h = std::exchange(o.h, nullptr); }
+        return *this;
+    }
     template <typename T> T as() const { return static_cast<T>(h); }
 };
 
@@ -96,12 +106,9 @@ struct UniqueIcon {
     ~UniqueIcon() { if (h) DestroyIcon(h); }
     UniqueIcon(const UniqueIcon&) = delete;
     UniqueIcon& operator=(const UniqueIcon&) = delete;
-    UniqueIcon(UniqueIcon&& other) noexcept : h(std::exchange(other.h, nullptr)) {}
-    UniqueIcon& operator=(UniqueIcon&& other) noexcept {
-        if (this != &other) {
-            if (h) DestroyIcon(h);
-            h = std::exchange(other.h, nullptr);
-        }
+    UniqueIcon(UniqueIcon&& o) noexcept : h(std::exchange(o.h, nullptr)) {}
+    UniqueIcon& operator=(UniqueIcon&& o) noexcept {
+        if (this != &o) { if (h) DestroyIcon(h); h = std::exchange(o.h, nullptr); }
         return *this;
     }
     HICON get() const { return h; }
@@ -113,6 +120,11 @@ struct UniqueMenu {
     ~UniqueMenu() { if (h) DestroyMenu(h); }
     UniqueMenu(const UniqueMenu&) = delete;
     UniqueMenu& operator=(const UniqueMenu&) = delete;
+    UniqueMenu(UniqueMenu&& o) noexcept : h(std::exchange(o.h, nullptr)) {}
+    UniqueMenu& operator=(UniqueMenu&& o) noexcept {
+        if (this != &o) { if (h) DestroyMenu(h); h = std::exchange(o.h, nullptr); }
+        return *this;
+    }
     HMENU get() const { return h; }
 };
 
@@ -122,6 +134,11 @@ struct UniqueKey {
     ~UniqueKey() { if (h) RegCloseKey(h); }
     UniqueKey(const UniqueKey&) = delete;
     UniqueKey& operator=(const UniqueKey&) = delete;
+    UniqueKey(UniqueKey&& o) noexcept : h(std::exchange(o.h, nullptr)) {}
+    UniqueKey& operator=(UniqueKey&& o) noexcept {
+        if (this != &o) { if (h) RegCloseKey(h); h = std::exchange(o.h, nullptr); }
+        return *this;
+    }
     HKEY get() const { return h; }
 };
 
@@ -131,6 +148,14 @@ struct UniqueHandle {
     ~UniqueHandle() { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h); }
     UniqueHandle(const UniqueHandle&) = delete;
     UniqueHandle& operator=(const UniqueHandle&) = delete;
+    UniqueHandle(UniqueHandle&& o) noexcept : h(std::exchange(o.h, nullptr)) {}
+    UniqueHandle& operator=(UniqueHandle&& o) noexcept {
+        if (this != &o) {
+            if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            h = std::exchange(o.h, nullptr);
+        }
+        return *this;
+    }
     HANDLE get() const { return h; }
 };
 
@@ -163,15 +188,15 @@ struct Config {
     int opacity = 240;
     bool shadow = true;
 
-    int date_size = 22;
+    int date_size = 26;
     bool date_bold = false;
-    std::wstring date_format = L"MM/dd ddd";
+    std::wstring date_format = L"MM/dd dddd";
     std::wstring date_locale = L"zh-CN";
     int date_offset_x = 0;
 
-    int time_size = 50;
+    int time_size = 58;
     bool time_bold = false;
-    int line_gap = 2;
+    int line_gap = 0;
     bool tabular_digits = true;
 
     DesktopMode desktop_mode = DesktopMode::Auto;
@@ -185,12 +210,6 @@ struct Config {
     bool autostart = false;
 
     std::vector<ColorPreset> colors;
-};
-
-struct DesktopHost {
-    HWND parent = nullptr;
-    HWND insert_after = nullptr;
-    HWND worker_behind = nullptr;
 };
 
 // -------------------- 字符串与编码辅助 --------------------
@@ -404,7 +423,7 @@ std::string build_default_ini(const Config& cfg) {
     out += "time_bold=" + std::string(cfg.time_bold ? "1" : "0") + "\r\n";
     out += "line_gap=" + std::to_string(cfg.line_gap) + "\r\n";
     out += "tabular_digits=" + std::string(cfg.tabular_digits ? "1" : "0") + "\r\n";
-    out += "; auto = 融入壁纸层（失败回退贴底），bottom = 始终贴底\r\n";
+    out += "; auto = 关联桌面宿主贴底（Win+D 保留），bottom = 纯贴底\r\n";
     out += "desktop_mode=" + std::string(cfg.desktop_mode == DesktopMode::Bottom ? "bottom" : "auto") + "\r\n";
     if (cfg.has_anchor) {
         out += "anchor_x=" + std::to_string(cfg.anchor_x) + "\r\n";
@@ -562,7 +581,7 @@ Config parse_ini_content(std::string_view raw) {
     return cfg;
 }
 
-// -------------------- 系统辅助（DPI、屏幕、自启、桌面层） --------------------
+// -------------------- 系统辅助（DPI、屏幕、自启、桌面宿主） --------------------
 
 UINT get_window_dpi(HWND hwnd) {
     using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
@@ -626,38 +645,23 @@ void sync_autostart_registry(bool enabled, const std::wstring& exe_path) {
 }
 
 BOOL CALLBACK find_shell_view_host_cb(HWND hwnd, LPARAM lparam) {
-    HWND def_view = FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr);
-    if (def_view) {
+    if (FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr)) {
         *reinterpret_cast<HWND*>(lparam) = hwnd;
         return FALSE;
     }
     return TRUE;
 }
 
-DesktopHost find_desktop_host() {
-    HWND progman = FindWindowW(L"Progman", nullptr);
-    if (!progman) return {};
-
-    DWORD_PTR ignored = 0;
-    SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &ignored);
-
-    // Windows 11 24H2+ raised desktop: SHELLDLL_DefView 与 WorkerW 均为 Progman 子窗口
-    HWND def_in_progman = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
-    HWND worker_in_progman = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
-    if (def_in_progman && worker_in_progman) {
-        return { progman, def_in_progman, worker_in_progman };
-    }
-
-    // 经典布局（Windows 10 / 较早 Windows 11）：WorkerW 为含 SHELLDLL_DefView 顶层窗口的下一个兄弟
-    HWND host = nullptr;
-    EnumWindows(find_shell_view_host_cb, reinterpret_cast<LPARAM>(&host));
-    if (host) {
-        HWND worker = FindWindowExW(nullptr, host, L"WorkerW", nullptr);
-        if (worker) {
-            return { worker, HWND_TOP, nullptr };
+HWND find_desktop_owner() {
+    if (HWND progman = FindWindowW(L"Progman", nullptr)) {
+        if (FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) {
+            return progman;
         }
     }
-    return {};
+    HWND host = nullptr;
+    EnumWindows(find_shell_view_host_cb, reinterpret_cast<LPARAM>(&host));
+    if (host) return host;
+    return FindWindowW(L"Progman", nullptr);
 }
 
 HICON create_tray_icon(int size) {
@@ -700,7 +704,6 @@ HICON create_tray_icon(int size) {
             const float d = std::min({ dr, d1, d2 });
             const float cov = std::clamp(1.0f - (d - stroke * 0.45f), 0.0f, 1.0f);
             const uint8_t a = static_cast<uint8_t>(cov * 255.0f + 0.5f);
-            // #4A9CFF -> R=74, G=156, B=255 (BGRA 预乘)
             uint8_t* p = px + (y * size + x) * 4;
             p[0] = static_cast<uint8_t>((255u * a + 127u) / 255u);
             p[1] = static_cast<uint8_t>((156u * a + 127u) / 255u);
@@ -800,10 +803,7 @@ public:
             0, 0, 0, 0, nullptr, nullptr, inst_, this);
         if (!ctrl_hwnd_) return 1;
 
-        clock_hwnd_ = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kClockClassName, L"DeskClock", WS_POPUP,
-            0, 0, 100, 50, nullptr, nullptr, inst_, this);
-        if (!clock_hwnd_) return 1;
+        if (!create_clock_window()) return 1;
 
         dpi_ = get_window_dpi(clock_hwnd_);
         ensure_anchor_valid();
@@ -824,7 +824,7 @@ private:
     HINSTANCE inst_ = nullptr;
     HWND ctrl_hwnd_ = nullptr;
     HWND clock_hwnd_ = nullptr;
-    HWND attached_parent_ = nullptr;
+    HWND desktop_owner_ = nullptr;
     UINT wm_taskbar_created_ = 0;
     UINT dpi_ = 96;
     WORD last_second_ = 61;
@@ -837,6 +837,13 @@ private:
     Config cfg_{};
     UniqueIcon tray_icon_{};
 
+    bool create_clock_window() {
+        clock_hwnd_ = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kClockClassName, L"DeskClock", WS_POPUP,
+            0, 0, 100, 50, nullptr, nullptr, inst_, this);
+        return clock_hwnd_ != nullptr;
+    }
+
     void refresh_mtime() {
         has_mtime_ = get_file_mtime(ini_path_, last_mtime_);
     }
@@ -848,8 +855,7 @@ private:
     }
 
     void ensure_ini_exists() {
-        DWORD attr = GetFileAttributesW(ini_path_.c_str());
-        if (attr == INVALID_FILE_ATTRIBUTES) {
+        if (GetFileAttributesW(ini_path_.c_str()) == INVALID_FILE_ATTRIBUTES) {
             write_file_bytes_atomic(ini_path_, build_default_ini(cfg_));
             refresh_mtime();
         }
@@ -960,46 +966,23 @@ private:
     }
 
     void apply_window_mode() {
-        if (!clock_hwnd_) return;
+        if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) return;
 
-        LONG_PTR style = GetWindowLongPtrW(clock_hwnd_, GWL_STYLE);
         LONG_PTR ex_style = GetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE);
         ex_style |= (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
 
         if (cfg_.locked) {
             ex_style |= WS_EX_TRANSPARENT;
-            DesktopHost host{};
-            if (cfg_.desktop_mode == DesktopMode::Auto) {
-                host = find_desktop_host();
-            }
-            if (host.parent) {
-                style = (style & ~WS_POPUP) | WS_CHILD;
-                SetWindowLongPtrW(clock_hwnd_, GWL_STYLE, style);
-                SetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE, ex_style);
-                SetParent(clock_hwnd_, host.parent);
-                attached_parent_ = host.parent;
-                SetWindowPos(clock_hwnd_, host.insert_after, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-                if (host.worker_behind) {
-                    SetWindowPos(host.worker_behind, clock_hwnd_, 0, 0, 0, 0,
-                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
-            } else {
-                SetParent(clock_hwnd_, nullptr);
-                attached_parent_ = nullptr;
-                style = (style & ~WS_CHILD) | WS_POPUP;
-                SetWindowLongPtrW(clock_hwnd_, GWL_STYLE, style);
-                SetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE, ex_style);
-                SetWindowPos(clock_hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-            }
+            desktop_owner_ = (cfg_.desktop_mode == DesktopMode::Auto) ? find_desktop_owner() : nullptr;
+            SetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE, ex_style);
+            SetWindowLongPtrW(clock_hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(desktop_owner_));
+            SetWindowPos(clock_hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         } else {
             ex_style &= ~WS_EX_TRANSPARENT;
-            SetParent(clock_hwnd_, nullptr);
-            attached_parent_ = nullptr;
-            style = (style & ~WS_CHILD) | WS_POPUP;
-            SetWindowLongPtrW(clock_hwnd_, GWL_STYLE, style);
+            desktop_owner_ = nullptr;
             SetWindowLongPtrW(clock_hwnd_, GWL_EXSTYLE, ex_style);
+            SetWindowLongPtrW(clock_hwnd_, GWLP_HWNDPARENT, 0);
             SetWindowPos(clock_hwnd_, HWND_TOP, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         }
@@ -1019,7 +1002,14 @@ private:
     }
 
     void render_clock() {
-        if (!clock_hwnd_) return;
+        if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) {
+            if (!create_clock_window()) return;
+            dpi_ = get_window_dpi(clock_hwnd_);
+            apply_window_mode();
+        } else if (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto &&
+                   (!desktop_owner_ || !IsWindow(desktop_owner_))) {
+            apply_window_mode();
+        }
 
         SYSTEMTIME st{};
         GetLocalTime(&st);
@@ -1150,7 +1140,6 @@ private:
             for (int x = 0; x < width; ++x) {
                 uint8_t* out_px = dst + (y * width + x) * 4;
                 if (!cfg_.locked) {
-                    // 解锁拖动时填充 alpha=1 透明命中区，防止点击数字空隙点穿
                     out_px[3] = 1;
                 }
                 if (draw_shadow) {
@@ -1178,15 +1167,6 @@ private:
         }
 
         POINT dst_pt{ cfg_.anchor_x - width, cfg_.anchor_y };
-        if (attached_parent_) {
-            if (!IsWindow(attached_parent_)) {
-                apply_window_mode();
-            }
-            if (attached_parent_) {
-                ScreenToClient(attached_parent_, &dst_pt);
-            }
-        }
-
         POINT src_pt{ 0, 0 };
         SIZE wnd_sz{ width, height };
         BLENDFUNCTION blend{};
@@ -1206,7 +1186,6 @@ private:
         if (delay == 0) {
             SYSTEMTIME st{};
             GetLocalTime(&st);
-            // 预留 18ms 缓冲避免系统定时器提前数毫秒唤醒导致慢一秒
             delay = 1000u - static_cast<UINT>(st.wMilliseconds) + 18u;
             if (delay < 20u || delay > 1050u) delay = 1000u;
         }
@@ -1338,10 +1317,12 @@ private:
             }
             if (wp == kTimerReattach) {
                 KillTimer(hwnd, kTimerReattach);
-                if (cfg_.locked) {
-                    apply_window_mode();
-                    render_clock();
+                if (!clock_hwnd_ || !IsWindow(clock_hwnd_)) {
+                    if (!create_clock_window()) return 0;
+                    dpi_ = get_window_dpi(clock_hwnd_);
                 }
+                apply_window_mode();
+                render_clock();
                 return 0;
             }
             break;
@@ -1394,7 +1375,7 @@ private:
                 tray_added_ = false;
             }
             if (clock_hwnd_) {
-                DestroyWindow(clock_hwnd_);
+                if (IsWindow(clock_hwnd_)) DestroyWindow(clock_hwnd_);
                 clock_hwnd_ = nullptr;
             }
             PostQuitMessage(0);
@@ -1465,7 +1446,6 @@ private:
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
-    // 入口第一时间读取 Shift 状态，避免初始化期间用户已松开按键
     const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
 
     UniqueHandle mutex(CreateMutexW(nullptr, FALSE, kMutexName));
