@@ -49,8 +49,8 @@ constexpr wchar_t kMutexName[]      = L"Local\\DeskClock_SingleInstance";
 constexpr wchar_t kRunRegPath[]     = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunRegValue[]    = L"DeskClock";
 
-constexpr UINT WM_APP_TRAY        = WM_APP + 1;
-constexpr UINT WM_APP_TOGGLE_TRAY = WM_APP + 2;
+constexpr UINT WM_APP_TRAY      = WM_APP + 1;
+constexpr UINT WM_APP_SHOW_TRAY = WM_APP + 2;
 
 constexpr UINT_PTR kTimerTick       = 1;
 constexpr UINT_PTR kTimerReattach   = 2;
@@ -150,6 +150,8 @@ struct DefaultPresetDef {
 
 constexpr std::array<DefaultPresetDef, 7> kDefaultPresets = {{
     { "柔白",   0xE5E7EB },
+    { "天蓝",   0x3D85FF },
+    { "海蓝",   0x2977FF },
     { "晴蓝",   0x4A9CFF },
     { "雾灰",   0xCBD2DC },
     { "云白",   0xF5F7FA },
@@ -176,9 +178,9 @@ struct Config {
     std::wstring date_locale = L"zh-CN";
     int date_offset_x = -8;
 
-    int time_size = 58;
+    int time_size = 60;
     bool time_bold = false;
-    int line_gap = -10;
+    int line_gap = -12;
     bool tabular_digits = true;
 
     DesktopMode desktop_mode = DesktopMode::Auto;
@@ -881,12 +883,14 @@ private:
 
     static bool update_font(UniqueGdiObj& slot, std::wstring& cached_name,
                             int& cached_px, bool& cached_bold,
-                            const wchar_t* name, int px, bool bold) {
+                            const wchar_t* name, int px, bool bold,
+                            int normal_weight = FW_NORMAL,
+                            int bold_weight = FW_SEMIBOLD) {
         if (slot && cached_px == px && cached_bold == bold && cached_name == name) {
             return true;
         }
         UniqueGdiObj next(CreateFontW(
-            px, 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL,
+            px, 0, 0, 0, bold ? bold_weight : normal_weight,
             FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
             name));
@@ -905,7 +909,7 @@ private:
         const int time_px = -MulDiv(cfg.time_size, dpi, 72);
 
         if (!update_font(date_font_, cached_date_font_name_, cached_date_px_, cached_date_bold_,
-                         date_name, date_px, cfg.date_bold)) {
+                         date_name, date_px, cfg.date_bold, FW_SEMIBOLD, FW_BOLD)) {
             return false;
         }
         if (!update_font(time_font_, cached_time_font_name_, cached_time_px_, cached_time_bold_,
@@ -1120,13 +1124,13 @@ public:
     explicit DeskClockApp(HINSTANCE inst) : inst_(inst) {}
     ~DeskClockApp() { update_win_event_hook(false); }
 
-    int run(bool shift_held) {
+    int run() {
         exe_path_ = get_exe_path();
         ini_path_ = get_ini_path(exe_path_);
         ini_dir_  = get_ini_dir(exe_path_);
         wm_taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
 
-        load_initial_config(shift_held);
+        load_initial_config();
         if (!register_classes()) return 1;
 
         ctrl_hwnd_ = CreateWindowExW(
@@ -1134,8 +1138,8 @@ public:
             0, 0, 0, 0, nullptr, nullptr, inst_, this);
         if (!ctrl_hwnd_) return 1;
 
-        // 允许低/中权限二次启动的 Shift 切换消息穿越 UIPI
-        ChangeWindowMessageFilterEx(ctrl_hwnd_, WM_APP_TOGGLE_TRAY, MSGFLT_ALLOW, nullptr);
+        // 允许低/中权限二次启动的恢复托盘消息穿越 UIPI
+        ChangeWindowMessageFilterEx(ctrl_hwnd_, WM_APP_SHOW_TRAY, MSGFLT_ALLOW, nullptr);
 
         const bool want_child = (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto &&
                                  !is_progman_noredirection());
@@ -1299,7 +1303,7 @@ private:
         }
     }
 
-    void load_initial_config(bool shift_held) {
+    void load_initial_config() {
         std::string raw;
         if (read_file_bytes(ini_path_, raw)) {
             cfg_ = parse_ini_content(raw);
@@ -1314,16 +1318,6 @@ private:
                 write_file_bytes_atomic(ini_path_, build_default_ini(cfg_));
                 refresh_mtime();
             }
-        }
-
-        if (shift_held) {
-            cfg_.show_tray = !cfg_.show_tray;
-            if (!cfg_.show_tray) cfg_.locked = true;
-            const std::array<std::pair<std::string_view, std::string>, 2> kv = {{
-                { "show_tray", cfg_.show_tray ? "1" : "0" },
-                { "locked", cfg_.locked ? "1" : "0" },
-            }};
-            persist_keys(kv);
         }
 
         sync_autostart_registry(cfg_.autostart, exe_path_);
@@ -1719,9 +1713,9 @@ private:
         AppendMenuW(more_menu.get(), MF_SEPARATOR, 0, nullptr);
         AppendMenuW(more_menu.get(), MF_STRING | (cfg_.autostart ? MF_CHECKED : 0), IDM_AUTOSTART, L"开机自启");
         AppendMenuW(more_menu.get(), MF_STRING, IDM_RESET_POS, L"重置位置");
-        AppendMenuW(more_menu.get(), MF_STRING, IDM_HIDE_TRAY, L"隐藏托盘图标");
-
+        
         AppendMenuW(menu.get(), MF_STRING | (cfg_.locked ? MF_CHECKED : 0), IDM_LOCK, L"锁定位置");
+        AppendMenuW(menu.get(), MF_STRING, IDM_HIDE_TRAY, L"隐藏托盘");
         if (AppendMenuW(menu.get(), MF_POPUP, reinterpret_cast<UINT_PTR>(color_menu.get()), L"字体颜色")) {
             color_menu.release();
         } else {
@@ -1910,8 +1904,10 @@ private:
             if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) show_tray_menu();
             return 0;
 
-        case WM_APP_TOGGLE_TRAY:
-            set_tray_visibility(!cfg_.show_tray);
+        case WM_APP_SHOW_TRAY:
+            if (!cfg_.show_tray) {
+                set_tray_visibility(true);
+            }
             return 0;
 
         case WM_TIMECHANGE:
@@ -2050,19 +2046,16 @@ private:
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
 
     UniqueHandle mutex(CreateMutexW(nullptr, FALSE, kMutexName));
     if (!mutex) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (shift_held) {
-            if (HWND existing = FindWindowW(kCtrlClassName, nullptr)) {
-                PostMessageW(existing, WM_APP_TOGGLE_TRAY, 0, 0);
-            }
+        if (HWND existing = FindWindowW(kCtrlClassName, nullptr)) {
+            PostMessageW(existing, WM_APP_SHOW_TRAY, 0, 0);
         }
         return 0;
     }
 
     DeskClockApp app(inst);
-    return app.run(shift_held);
+    return app.run();
 }
