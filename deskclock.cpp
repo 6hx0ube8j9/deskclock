@@ -1138,8 +1138,10 @@ public:
             WS_EX_TOOLWINDOW, kCtrlClassName, L"DeskClockCtrl", WS_POPUP,
             0, 0, 0, 0, nullptr, nullptr, inst_, this);
         if (!ctrl_hwnd_) return 1;
-
-        // 允许低/中权限二次启动的恢复托盘消息穿越 UIPI
+        
+        if (wm_taskbar_created_ != 0) {
+            ChangeWindowMessageFilterEx(ctrl_hwnd_, wm_taskbar_created_, MSGFLT_ALLOW, nullptr);
+        }
         ChangeWindowMessageFilterEx(ctrl_hwnd_, WM_APP_SHOW_TRAY, MSGFLT_ALLOW, nullptr);
 
         const bool want_child = (cfg_.locked && cfg_.desktop_mode == DesktopMode::Auto &&
@@ -2048,14 +2050,18 @@ private:
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
 
-    UniqueHandle mutex(CreateMutexW(nullptr, FALSE, kMutexName));
-    if (!mutex) return 1;
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    HANDLE raw_mutex = CreateMutexW(nullptr, FALSE, kMutexName);
+    const DWORD mutex_err = GetLastError();
+    UniqueHandle mutex(raw_mutex);
+
+    if ((raw_mutex && mutex_err == ERROR_ALREADY_EXISTS) ||
+        (!raw_mutex && mutex_err == ERROR_ACCESS_DENIED)) {
         if (HWND existing = FindWindowW(kCtrlClassName, nullptr)) {
             PostMessageW(existing, WM_APP_SHOW_TRAY, 0, 0);
         }
         return 0;
     }
+    if (!raw_mutex) return 1;
 
     DeskClockApp app(inst);
     return app.run();
