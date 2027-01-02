@@ -191,7 +191,6 @@ struct Config {
 
     bool locked = false;
     bool show_tray = true;
-    bool autostart = false;
 
     std::vector<ColorPreset> colors;
 };
@@ -448,7 +447,6 @@ std::string build_default_ini(const Config& cfg) {
     }
     out += "locked=" + std::string(cfg.locked ? "1" : "0") + "\r\n";
     out += "show_tray=" + std::string(cfg.show_tray ? "1" : "0") + "\r\n";
-    out += "autostart=" + std::string(cfg.autostart ? "1" : "0") + "\r\n";
     out += "\r\n[colors]\r\n";
     out += "; 格式：名称=#RRGGBB\r\n";
     for (const auto& c : kDefaultPresets) {
@@ -599,8 +597,6 @@ void apply_clock_setting(Config& cfg, std::string_view key, std::string_view val
         if (auto b = parse_bool(val)) cfg.locked = *b;
     } else if (ascii_iequals(key, "show_tray")) {
         if (auto b = parse_bool(val)) cfg.show_tray = *b;
-    } else if (ascii_iequals(key, "autostart")) {
-        if (auto b = parse_bool(val)) cfg.autostart = *b;
     }
 }
 
@@ -704,39 +700,58 @@ bool is_anchor_on_screen(int ax, int ay, int w, int h) {
     return MonitorFromPoint(probe, MONITOR_DEFAULTTONULL) != nullptr;
 }
 
+bool is_autostart_registered(const std::wstring& exe_path) {
+    if (exe_path.empty()) return false;
+
+    DWORD bytes = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunRegPath, kRunRegValue,
+                     RRF_RT_REG_SZ, nullptr, nullptr, &bytes) != ERROR_SUCCESS ||
+        bytes < sizeof(wchar_t) || bytes > 65536 || (bytes % sizeof(wchar_t)) != 0) {
+        return false;
+    }
+
+    std::wstring val(bytes / sizeof(wchar_t), L'\0');
+    DWORD buf_bytes = bytes;
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunRegPath, kRunRegValue,
+                     RRF_RT_REG_SZ, nullptr, val.data(), &buf_bytes) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    std::wstring_view view(val.c_str());
+    while (!view.empty() && (view.front() == L' ' || view.front() == L'\t')) view.remove_prefix(1);
+    while (!view.empty() && (view.back() == L' ' || view.back() == L'\t')) view.remove_suffix(1);
+    if (view.size() >= 2 && view.front() == L'"' && view.back() == L'"') {
+        view.remove_prefix(1);
+        view.remove_suffix(1);
+    }
+
+    return view.size() == exe_path.size() &&
+           CompareStringOrdinal(view.data(), static_cast<int>(view.size()),
+                                exe_path.c_str(), static_cast<int>(exe_path.size()),
+                                TRUE) == CSTR_EQUAL;
+}
+
 void sync_autostart_registry(bool enabled, const std::wstring& exe_path) {
-    if (enabled && exe_path.empty()) return;
+    if (!enabled) {
+        HKEY raw = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunRegPath, 0, KEY_SET_VALUE, &raw) == ERROR_SUCCESS) {
+            UniqueKey key(raw);
+            RegDeleteValueW(key.get(), kRunRegValue);
+        }
+        return;
+    }
+    if (exe_path.empty()) return;
 
     HKEY raw = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunRegPath, 0, nullptr, 0,
-                        KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &raw, nullptr) != ERROR_SUCCESS) {
+                        KEY_SET_VALUE, nullptr, &raw, nullptr) != ERROR_SUCCESS) {
         return;
     }
     UniqueKey key(raw);
-    if (!enabled) {
-        RegDeleteValueW(key.get(), kRunRegValue);
-        return;
-    }
-
     const std::wstring target = L"\"" + exe_path + L"\"";
-    std::wstring cur(target.size() + 2, L'\0');
-    DWORD size = static_cast<DWORD>((cur.size() - 1) * sizeof(wchar_t));
-    DWORD type = 0;
-    const LSTATUS st = RegQueryValueExW(
-        key.get(), kRunRegValue, nullptr, &type,
-        reinterpret_cast<LPBYTE>(cur.data()), &size);
-
-    bool same = false;
-    if (st == ERROR_SUCCESS && type == REG_SZ && (size % sizeof(wchar_t)) == 0) {
-        size_t chars = size / sizeof(wchar_t);
-        if (chars > 0 && cur[chars - 1] == L'\0') --chars;
-        same = (std::wstring_view(cur.data(), chars) == target);
-    }
-    if (!same) {
-        RegSetValueExW(key.get(), kRunRegValue, 0, REG_SZ,
-                       reinterpret_cast<const BYTE*>(target.c_str()),
-                       static_cast<DWORD>((target.size() + 1) * sizeof(wchar_t)));
-    }
+    RegSetValueExW(key.get(), kRunRegValue, 0, REG_SZ,
+                   reinterpret_cast<const BYTE*>(target.c_str()),
+                   static_cast<DWORD>((target.size() + 1) * sizeof(wchar_t)));
 }
 
 BOOL CALLBACK find_shell_view_host_cb(HWND hwnd, LPARAM lparam) {
@@ -1322,8 +1337,6 @@ private:
                 refresh_mtime();
             }
         }
-
-        sync_autostart_registry(cfg_.autostart, exe_path_);
     }
 
     void check_ini_hot_reload() {
@@ -1336,7 +1349,6 @@ private:
         last_mtime_ = ft;
         has_mtime_ = true;
 
-        const bool old_autostart = cfg_.autostart;
         const bool old_show_tray = cfg_.show_tray;
         const bool old_locked = cfg_.locked;
         const DesktopMode old_mode = cfg_.desktop_mode;
@@ -1354,7 +1366,6 @@ private:
         invalidate_date_cache();
         ensure_anchor_valid();
 
-        if (cfg_.autostart != old_autostart) sync_autostart_registry(cfg_.autostart, exe_path_);
         if (cfg_.show_tray != old_show_tray) {
             if (cfg_.show_tray && !tray_icon_) {
                 tray_icon_.reset(load_tray_icon(inst_, get_window_dpi(ctrl_hwnd_)));
@@ -1714,7 +1725,9 @@ private:
         
         AppendMenuW(more_menu.get(), MF_STRING, IDM_OPEN_INI, L"打开配置.ini");
         AppendMenuW(more_menu.get(), MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(more_menu.get(), MF_STRING | (cfg_.autostart ? MF_CHECKED : 0), IDM_AUTOSTART, L"开机自启");
+        AppendMenuW(more_menu.get(),
+            MF_STRING | (is_autostart_registered(exe_path_) ? MF_CHECKED : 0),
+            IDM_AUTOSTART, L"开机自启");
         AppendMenuW(more_menu.get(), MF_STRING, IDM_RESET_POS, L"重置位置");
         
         AppendMenuW(menu.get(), MF_STRING | (cfg_.locked ? MF_CHECKED : 0), IDM_LOCK, L"锁定位置");
@@ -1760,12 +1773,8 @@ private:
             break;
         }
         case IDM_AUTOSTART: {
-            cfg_.autostart = !cfg_.autostart;
-            sync_autostart_registry(cfg_.autostart, exe_path_);
-            const std::array<std::pair<std::string_view, std::string>, 1> kv = {{
-                { "autostart", cfg_.autostart ? "1" : "0" },
-            }};
-            persist_keys(kv);
+            const bool next = !is_autostart_registered(exe_path_);
+            sync_autostart_registry(next, exe_path_);
             break;
         }
         case IDM_OPEN_INI:
@@ -1804,6 +1813,7 @@ private:
         PostMessageW(ctrl_hwnd_, WM_NULL, 0, 0);
 
         execute_tray_command(cmd);
+        if (!ctrl_hwnd_ || !IsWindow(ctrl_hwnd_)) return;
         if (pending_ini_reload_) {
             pending_ini_reload_ = false;
             check_ini_hot_reload();
@@ -1961,6 +1971,7 @@ private:
                 if (IsWindow(clock_hwnd_)) DestroyWindow(clock_hwnd_);
                 clock_hwnd_ = nullptr;
             }
+            ctrl_hwnd_ = nullptr;
             PostQuitMessage(0);
             return 0;
         }
@@ -2012,7 +2023,7 @@ private:
         }
 
         case WM_CLOSE:
-            DestroyWindow(ctrl_hwnd_);
+            if (ctrl_hwnd_ && IsWindow(ctrl_hwnd_)) DestroyWindow(ctrl_hwnd_);
             return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
