@@ -148,7 +148,7 @@ struct DefaultPresetDef {
     uint32_t rgb;
 };
 
-constexpr std::array<DefaultPresetDef, 7> kDefaultPresets = {{
+constexpr auto kDefaultPresets = std::to_array<DefaultPresetDef>({
     { "柔白",   0xE5E7EB },
     { "天蓝",   0x3D85FF },
     { "海蓝",   0x2977FF },
@@ -158,7 +158,7 @@ constexpr std::array<DefaultPresetDef, 7> kDefaultPresets = {{
     { "暖白",   0xF2E8D5 },
     { "墨灰",   0x23272E },
     { "琥珀橙", 0xDB6204 },
-}};
+});
 
 enum class DesktopMode { Auto, Bottom };
 
