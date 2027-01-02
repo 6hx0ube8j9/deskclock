@@ -947,8 +947,9 @@ private:
 
         const double luma = 0.299 * layout.cr + 0.587 * layout.cg + 0.114 * layout.cb;
         layout.draw_shadow = cfg.shadow && luma >= 128.0;
-        layout.shadow_off = layout.draw_shadow ? std::max(1, MulDiv(2, dpi, 96)) : 0;
-        const int shadow_pad = layout.draw_shadow ? (layout.shadow_off + 2) : 0;
+        const int base_shadow_off = std::max(1, MulDiv(2, dpi, 96));
+        layout.shadow_off = layout.draw_shadow ? base_shadow_off : 0;
+        const int shadow_pad = cfg.shadow ? (base_shadow_off + 2) : 0;
 
         const int pad_x = std::max(6, MulDiv(12, dpi, 96));
         const int pad_y = std::max(4, MulDiv(6, dpi, 96));
