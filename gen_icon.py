@@ -4,7 +4,7 @@ import zlib
 from pathlib import Path
 
 SIZES = (16, 20, 24, 32, 40, 48, 64, 256)
-R, G, B = 74, 156, 255  # #4A9CFF
+R, G, B = 14, 138, 125  # #0E8A7D Fluent 青绿
 
 
 def dist_seg(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
