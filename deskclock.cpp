@@ -166,7 +166,7 @@ struct Config {
     std::wstring font = L"Segoe UI";
     std::wstring date_font;   // 留空时回退至 font
     std::wstring time_font;   // 留空时回退至 font
-    std::string color_value = "柔白";
+    std::string color_value = "#E5E7EB";
     std::string active_color_name = "柔白";
     uint32_t color_rgb = 0xE5E7EB;
     int opacity = 240;
@@ -422,10 +422,9 @@ std::string build_default_ini(const Config& cfg) {
     std::string out;
     out.reserve(512);
     out += "[clock]\r\n";
-    out += "; [colors] 预设名称或 #RRGGBB\r\n";
-    out += "color=" + cfg.color_value + "\r\n";
+    out += "color=" + format_hex_color(cfg.color_rgb) + "\r\n";
     out += "font=" + wide_to_utf8(cfg.font) + "\r\n";
-    out += "; 留空时回退至 font\r\n";
+    out += "; 为空使用 font\r\n";
     out += "date_font=" + wide_to_utf8(cfg.date_font) + "\r\n";
     out += "time_font=" + wide_to_utf8(cfg.time_font) + "\r\n";
     out += "opacity=" + std::to_string(cfg.opacity) + "\r\n";
@@ -439,7 +438,7 @@ std::string build_default_ini(const Config& cfg) {
     out += "time_bold=" + std::string(cfg.time_bold ? "1" : "0") + "\r\n";
     out += "line_gap=" + std::to_string(cfg.line_gap) + "\r\n";
     out += "tabular_digits=" + std::string(cfg.tabular_digits ? "1" : "0") + "\r\n";
-    out += "; auto: 自动适配桌面层级，bottom: 仅置底\r\n";
+    out += "; auto: 自动 / bottom: 置底\r\n";
     out += "desktop_mode=" + std::string(cfg.desktop_mode == DesktopMode::Bottom ? "bottom" : "auto") + "\r\n";
     if (cfg.has_anchor) {
         out += "anchor_x=" + std::to_string(cfg.anchor_x) + "\r\n";
@@ -448,7 +447,7 @@ std::string build_default_ini(const Config& cfg) {
     out += "locked=" + std::string(cfg.locked ? "1" : "0") + "\r\n";
     out += "show_tray=" + std::string(cfg.show_tray ? "1" : "0") + "\r\n";
     out += "\r\n[colors]\r\n";
-    out += "; 格式：名称=#RRGGBB\r\n";
+    out += "; 名称=#RRGGBB\r\n";
     for (const auto& c : kDefaultPresets) {
         out += std::string(c.name) + "=" + format_hex_color(c.rgb) + "\r\n";
     }
@@ -1750,11 +1749,12 @@ private:
     void execute_tray_command(UINT cmd) {
         if (cmd >= IDM_COLOR_BASE && cmd < IDM_COLOR_BASE + cfg_.colors.size()) {
             const auto& picked = cfg_.colors[cmd - IDM_COLOR_BASE];
-            cfg_.color_value = picked.name;
+            const std::string hex = format_hex_color(picked.rgb);
+            cfg_.color_value = hex;
             cfg_.active_color_name = picked.name;
             cfg_.color_rgb = picked.rgb;
             const std::array<std::pair<std::string_view, std::string>, 1> kv = {{
-                { "color", picked.name },
+                { "color", hex },
             }};
             persist_keys(kv);
             render_clock();
